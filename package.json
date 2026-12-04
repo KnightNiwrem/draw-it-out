@@ -1,21 +1,27 @@
 {
-  "name": "template-bun",
+  "name": "draw-it-out",
+  "description": "Contractor-style visual briefing and living decision ledger loop for AI coding agents",
   "private": true,
   "type": "module",
   "packageManager": "bun@1.4.5",
+  "bin": {
+    "draw-it-out": "./bin/draw-it-out"
+  },
   "scripts": {
-    "dev": "bun --watch src/main.ts",
-    "start": "bun src/main.ts",
+    "cli": "bun src/cli.ts",
     "fmt:check": "biome format .",
     "fmt": "biome format --write .",
     "lint": "biome lint --error-on-warnings .",
-    "check": "tsc --noEmit",
-    "test": "bun test"
+    "check": "tsc --noEmit && tsc -p tsconfig.src.json --noEmit",
+    "test": "bun test tests/validate.test.ts tests/state.test.ts tests/export.test.ts tests/server.test.ts",
+    "test:e2e": "bun test ./tests/deck.e2e.ts"
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.10",
     "@types/bun": "1.4.5",
+    "@types/node": "^26.6.11",
     "fallow": "3.53.0",
+    "playwright-core": "^1.65.2",
     "typescript": "7.0.2"
   }
 }

@@ -1,0 +1,215 @@
+import { describe, expect, test } from 'bun:test';
+import { SCHEMA_VERSION, type SessionState } from '../src/types.ts';
+import {
+  ValidationError,
+  validateFeedbackInput,
+  validateRoundDraft,
+  validateSessionId,
+} from '../src/validate.ts';
+import { makeRoundOneDraft } from './fixtures.ts';
+
+describe('validateSessionId', () => {
+  test('accepts safe lowercase slugs', () => {
+    expect(validateSessionId('20261204-auth-refactor-a1b2')).toBe('20261204-auth-refactor-a1b2');
+  });
+
+  test('rejects path traversal and uppercase characters', () => {
+    expect(() => validateSessionId('../etc/passwd')).toThrow(ValidationError);
+    expect(() => validateSessionId('Session_Upper')).toThrow(ValidationError);
+    expect(() => validateSessionId('')).toThrow(ValidationError);
+  });
+});
+
+describe('validateRoundDraft', () => {
+  test('accepts a rich Round 1 draft containing all slide kinds and visual types', () => {
+    const validated = validateRoundDraft(makeRoundOneDraft());
+    expect(validated.kind).toBe('initial');
+    expect(validated.slides).toHaveLength(4);
+  });
+
+  test('reports actionable hint when singular visual field is used instead of visuals', () => {
+    const broken = {
+      kind: 'initial',
+      title: 'Broken visual key',
+      slides: [
+        {
+          id: 's1',
+          kind: 'context',
+          title: 'Findings',
+          summary: 'Summary',
+          visual: { kind: 'code', code: 'const x = 1;' },
+          findings: [{ label: 'One', detail: 'Detail' }],
+        },
+      ],
+    };
+
+    try {
+      validateRoundDraft(broken);
+      throw new Error('Expected ValidationError');
+    } catch (error) {
+      expect(error).toBeInstanceOf(ValidationError);
+      expect((error as ValidationError).issues.join('\n')).toContain('use round.slides[0].visuals');
+    }
+  });
+
+  test('rejects flow edges and sequence steps referencing unknown IDs', () => {
+    const broken = {
+      kind: 'initial',
+      title: 'Broken refs',
+      slides: [
+        {
+          id: 's1',
+          kind: 'mental-model',
+          title: 'Flow',
+          summary: 'Summary',
+          proposedFlow: ['Step 1'],
+          visuals: [
+            {
+              kind: 'flow',
+              nodes: [{ id: 'a', label: 'Node A' }],
+              edges: [{ from: 'a', to: 'missing-node' }],
+            },
+            {
+              kind: 'sequence',
+              participants: [
+                { id: 'p1', label: 'P1' },
+                { id: 'p2', label: 'P2' },
+              ],
+              steps: [{ from: 'p1', to: 'ghost', label: 'call' }],
+            },
+          ],
+        },
+      ],
+    };
+
+    try {
+      validateRoundDraft(broken);
+      throw new Error('Expected ValidationError');
+    } catch (error) {
+      expect(error).toBeInstanceOf(ValidationError);
+      const joined = (error as ValidationError).issues.join('\n');
+      expect(joined).toContain('unknown node "missing-node"');
+      expect(joined).toContain('unknown participant "ghost"');
+    }
+  });
+
+  test('rejects mismatched recommendedOptionId and duplicate slide IDs', () => {
+    const draft = makeRoundOneDraft();
+    const decisionSlide = draft.slides[2];
+    if (decisionSlide?.kind !== 'decision') {
+      throw new Error('Fixture shape mismatch');
+    }
+    const broken = {
+      ...draft,
+      slides: [
+        draft.slides[0],
+        { ...draft.slides[1], id: draft.slides[0]?.id },
+        {
+          ...decisionSlide,
+          decision: {
+            ...decisionSlide.decision,
+            recommendedOptionId: 'nonexistent-option',
+          },
+        },
+      ],
+    };
+
+    try {
+      validateRoundDraft(broken);
+      throw new Error('Expected ValidationError');
+    } catch (error) {
+      expect(error).toBeInstanceOf(ValidationError);
+      const joined = (error as ValidationError).issues.join('\n');
+      expect(joined).toContain('duplicated within the round');
+      expect(joined).toContain('does not match any option id');
+    }
+  });
+});
+
+describe('validateFeedbackInput', () => {
+  const sampleSession: SessionState = {
+    schemaVersion: SCHEMA_VERSION,
+    sessionId: '20261204-test-abcd',
+    title: 'Test',
+    workspacePath: '/tmp/repo',
+    createdAt: '2026-12-04T00:00:00.000Z',
+    updatedAt: '2026-12-04T00:00:00.000Z',
+    phase: 'awaiting-feedback',
+    rounds: [
+      {
+        roundNumber: 1,
+        kind: 'initial',
+        title: 'Round 1',
+        publishedAt: '2026-12-04T00:00:00.000Z',
+        slides: [
+          {
+            id: 'decision-storage',
+            kind: 'decision',
+            title: 'Storage',
+            summary: 'Pick storage',
+            decisionId: 'session-storage',
+          },
+        ],
+      },
+    ],
+    decisions: {
+      'session-storage': {
+        id: 'session-storage',
+        title: 'Storage',
+        question: 'Where?',
+        whyAsking: 'Hard to move',
+        doorType: 'one-way',
+        recommendedOptionId: 'home-dir',
+        recommendationRationale: 'Clean',
+        introducedInRound: 1,
+        lastUpdatedRound: 1,
+        options: [
+          { id: 'home-dir', label: 'Home', summary: 'Outside', tradeoffs: [] },
+          { id: 'repo-local', label: 'Repo', summary: 'Inside', tradeoffs: [] },
+        ],
+      },
+    },
+    assumptions: {
+      'idle-timeout': {
+        id: 'idle-timeout',
+        statement: '30m timeout',
+        rationale: 'Clean',
+        status: 'accepted',
+        introducedInRound: 1,
+      },
+    },
+    submissions: [],
+  };
+
+  test('requires selectedOptionId or customDirection when conviction is locked or leaning', () => {
+    expect(() =>
+      validateFeedbackInput(
+        {
+          roundNumber: 1,
+          intent: 'iterate',
+          slideComments: [],
+          decisionResponses: [{ decisionId: 'session-storage', conviction: 'locked' }],
+          assumptionChallenges: [],
+        },
+        sampleSession,
+      ),
+    ).toThrow(ValidationError);
+  });
+
+  test('allows conviction open without selected option and accepts requestDeepDive without comment text', () => {
+    const result = validateFeedbackInput(
+      {
+        roundNumber: 1,
+        intent: 'iterate',
+        slideComments: [{ slideId: 'decision-storage', requestDeepDive: true }],
+        decisionResponses: [
+          { decisionId: 'session-storage', conviction: 'open', note: 'Need spike' },
+        ],
+        assumptionChallenges: [{ assumptionId: 'idle-timeout', note: 'Make configurable' }],
+      },
+      sampleSession,
+    );
+    expect(result.slideComments[0]?.requestDeepDive).toBe(true);
+    expect(result.decisionResponses[0]?.conviction).toBe('open');
+  });
+});
