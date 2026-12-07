@@ -107,12 +107,15 @@ export async function writeTextAtomic(
     .stat(targetPath)
     .then((stat) => stat.mode & 0o777)
     .catch(() => undefined);
-  const fileMode = existingMode ?? mode;
   const tmpPath = `${targetPath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
   try {
-    await fs.writeFile(tmpPath, content, { encoding: 'utf8', mode: 0o600 });
-    if (fileMode !== 0o600) {
-      await fs.chmod(tmpPath, fileMode);
+    if (existingMode !== undefined) {
+      await fs.writeFile(tmpPath, content, { encoding: 'utf8', mode: 0o600 });
+      if (existingMode !== 0o600) {
+        await fs.chmod(tmpPath, existingMode);
+      }
+    } else {
+      await fs.writeFile(tmpPath, content, { encoding: 'utf8', mode });
     }
     await fs.rename(tmpPath, targetPath);
   } catch (error) {

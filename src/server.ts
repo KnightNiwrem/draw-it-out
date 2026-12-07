@@ -140,17 +140,16 @@ export async function startSessionServer(
   options: StartServerOptions,
 ): Promise<RunningSessionServer> {
   // Confirm the session exists before binding a socket.
-  const initialSession = await loadSession(options.sessionId, options.homeDir);
+  await loadSession(options.sessionId, options.homeDir);
 
   const token = options.token ?? crypto.randomBytes(16).toString('hex');
   const idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
   const sessionPaths = getSessionPaths(options.sessionId, options.homeDir);
-  const sseClients = new Set<ServerResponse>();
+  const sseClients = new Map<ServerResponse, string>();
 
   let actualPort = options.port ?? 0;
   let lastActivityAt = Date.now();
   let lastStateSignature = (await readStateSignature(sessionPaths.statePath)) ?? '';
-  let lastBroadcastPayload = JSON.stringify(buildClientPayload(initialSession));
   let pollInFlight = false;
   let closed = false;
 
@@ -161,14 +160,11 @@ export async function startSessionServer(
     try {
       const session = preloaded ?? (await loadSession(options.sessionId, options.homeDir));
       const serialized = JSON.stringify(buildClientPayload(session));
-      if (serialized === lastBroadcastPayload) {
-        return true;
-      }
-      lastBroadcastPayload = serialized;
       const payload = `event: state\ndata: ${serialized}\n\n`;
-      for (const client of sseClients) {
-        if (!client.writableEnded && !client.destroyed) {
+      for (const [client, lastDelivered] of sseClients) {
+        if (!client.writableEnded && !client.destroyed && lastDelivered !== serialized) {
           client.write(payload);
+          sseClients.set(client, serialized);
         }
       }
       return true;
@@ -218,6 +214,7 @@ export async function startSessionServer(
 
     if (method === 'GET' && pathname === '/api/events') {
       const session = await loadSession(options.sessionId, options.homeDir);
+      const serialized = JSON.stringify(buildClientPayload(session));
       res.writeHead(200, {
         'Content-Type': 'text/event-stream; charset=utf-8',
         'Cache-Control': 'no-cache, no-transform',
@@ -225,12 +222,12 @@ export async function startSessionServer(
         'X-Content-Type-Options': 'nosniff',
         'Referrer-Policy': 'no-referrer',
       });
-      sseClients.add(res);
+      sseClients.set(res, serialized);
       req.on('close', () => {
         sseClients.delete(res);
         lastActivityAt = Date.now();
       });
-      res.write(`event: state\ndata: ${JSON.stringify(buildClientPayload(session))}\n\n`);
+      res.write(`event: state\ndata: ${serialized}\n\n`);
       return;
     }
 
@@ -375,7 +372,7 @@ export async function startSessionServer(
   }, STATE_POLL_INTERVAL_MS);
 
   const heartbeatTimer = setInterval(() => {
-    for (const client of sseClients) {
+    for (const client of sseClients.keys()) {
       if (!client.writableEnded && !client.destroyed) {
         client.write(': ping\n\n');
       }
@@ -389,7 +386,7 @@ export async function startSessionServer(
     closed = true;
     clearInterval(pollTimer);
     clearInterval(heartbeatTimer);
-    for (const client of sseClients) {
+    for (const client of sseClients.keys()) {
       client.end();
     }
     sseClients.clear();

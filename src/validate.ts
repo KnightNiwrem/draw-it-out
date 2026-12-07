@@ -1055,10 +1055,11 @@ export function validateSessionState(input: unknown): SessionState {
 function isLoopbackServerUrl(rawUrl: string, expectedPort: number): boolean {
   try {
     const parsed = new URL(rawUrl);
+    const effectivePort = parsed.port === '' ? 80 : Number(parsed.port);
     return (
       parsed.protocol === 'http:' &&
       (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost') &&
-      Number(parsed.port) === expectedPort
+      effectivePort === expectedPort
     );
   } catch {
     return false;

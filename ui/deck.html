@@ -2134,6 +2134,7 @@
         const submittedSessionId = state.session.sessionId;
         const submittedRoundNumber = round.roundNumber;
         const submittedRevision = state.draftRevision;
+        const submittedDraftJson = JSON.stringify(state.draft);
 
         const payload = {
           roundNumber: submittedRoundNumber,
@@ -2162,7 +2163,15 @@
             throw new Error(data.error || 'Failed to submit feedback');
           }
           const stillOnSubmittedRound = state.selectedRoundNumber === submittedRoundNumber;
-          if (!stillOnSubmittedRound || state.draftRevision === submittedRevision) {
+          const storedKey = draftStorageKey(submittedSessionId, submittedRoundNumber);
+          let storedMatchesSubmitted = true;
+          try {
+            const stored = localStorage.getItem(storedKey);
+            storedMatchesSubmitted = stored === null || stored === submittedDraftJson;
+          } catch {
+            storedMatchesSubmitted = true;
+          }
+          if (storedMatchesSubmitted && (!stillOnSubmittedRound || state.draftRevision === submittedRevision)) {
             clearDraftForRound(submittedSessionId, submittedRoundNumber);
           }
           if (stillOnSubmittedRound && state.draftRevision === submittedRevision) {

@@ -313,6 +313,9 @@ describe('validateFeedbackInput', () => {
       startedAt: '2026-12-04T00:00:00.000Z',
     };
     expect(parseServerMetadata(validMeta)?.port).toBe(4321);
+    expect(
+      parseServerMetadata({ ...validMeta, port: 80, url: 'http://127.0.0.1:80/?token=abc' })?.port,
+    ).toBe(80);
     expect(parseServerMetadata({ sessionId: 'bad id', pid: 123 })).toBeUndefined();
     expect(parseServerMetadata({ ...validMeta, pid: 0 })).toBeUndefined();
     expect(parseServerMetadata({ ...validMeta, port: 0 })).toBeUndefined();
