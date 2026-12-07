@@ -8,7 +8,7 @@ import {
 } from './types.ts';
 
 function formatInlineText(value: string): string {
-  return value.replace(/\r?\n+/g, ' ').trim();
+  return value.replace(/[\r\n]+/g, ' ').trim();
 }
 
 function formatCodeSpan(value: string): string {
@@ -120,8 +120,12 @@ function renderTensionsSection(tensions: readonly DecisionRecord[]): string[] {
 }
 
 function renderApprovalNotes(session: SessionState): string[] {
+  const latestRoundNumber = session.rounds[session.rounds.length - 1]?.roundNumber;
   const approval = [...session.submissions].reverse().find((sub) => sub.intent === 'approve');
-  if (!approval) {
+  if (
+    !approval ||
+    (latestRoundNumber !== undefined && approval.roundNumber !== latestRoundNumber)
+  ) {
     return [];
   }
   const hasOverall = Boolean(approval.overallNote);
@@ -135,8 +139,10 @@ function renderApprovalNotes(session: SessionState): string[] {
   }
   for (const comment of comments) {
     const suffix = comment.requestDeepDive ? ' _(requested deeper follow-up)_' : '';
-    const body = comment.comment ? formatInlineText(comment.comment) : 'Requested deeper follow-up';
-    lines.push(`- **Slide \`${comment.slideId}\`:** ${body}${suffix}`);
+    const body = comment.comment
+      ? `${formatInlineText(comment.comment)}${suffix}`
+      : 'Requested deeper follow-up';
+    lines.push(`- **Slide \`${comment.slideId}\`:** ${body}`);
   }
   lines.push('');
   return lines;

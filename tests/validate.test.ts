@@ -19,7 +19,7 @@ describe('SKILL.md frontmatter validity', () => {
   test('root SKILL.md and local skill files have valid YAML frontmatter', async () => {
     for (const relPath of ['SKILL.md', '.agents/skills/code-quality/SKILL.md']) {
       const content = await fs.readFile(path.join(REPO_ROOT, relPath), 'utf8');
-      const match = content.match(/^---\n([\s\S]*?)\n---\n/);
+      const match = content.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n/);
       expect(match?.[1]).toBeDefined();
       const parsed = Bun.YAML.parse(match?.[1] ?? '') as Record<string, unknown>;
       expect(typeof parsed.name).toBe('string');
@@ -304,16 +304,22 @@ describe('validateFeedbackInput', () => {
     expect(() => validateSessionState({ ...sampleSession, phase: 'bogus' })).toThrow(
       ValidationError,
     );
+    const validMeta = {
+      sessionId: '20261204-test-abcd',
+      pid: 1234,
+      port: 4321,
+      token: 'abc',
+      url: 'http://127.0.0.1:4321/?token=abc',
+      startedAt: '2026-12-04T00:00:00.000Z',
+    };
+    expect(parseServerMetadata(validMeta)?.port).toBe(4321);
     expect(parseServerMetadata({ sessionId: 'bad id', pid: 123 })).toBeUndefined();
+    expect(parseServerMetadata({ ...validMeta, pid: 0 })).toBeUndefined();
+    expect(parseServerMetadata({ ...validMeta, port: 0 })).toBeUndefined();
+    expect(parseServerMetadata({ ...validMeta, port: 65536 })).toBeUndefined();
+    expect(parseServerMetadata({ ...validMeta, url: 'https://evil.example/' })).toBeUndefined();
     expect(
-      parseServerMetadata({
-        sessionId: '20261204-test-abcd',
-        pid: 1234,
-        port: 4321,
-        token: 'abc',
-        url: 'http://127.0.0.1:4321/?token=abc',
-        startedAt: '2026-12-04T00:00:00.000Z',
-      })?.port,
-    ).toBe(4321);
+      parseServerMetadata({ ...validMeta, url: 'http://127.0.0.1:9999/?token=abc' }),
+    ).toBeUndefined();
   });
 });

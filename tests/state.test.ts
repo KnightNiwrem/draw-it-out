@@ -349,7 +349,7 @@ describe('session state lifecycle', () => {
     );
     expect(afterRemoval.decisions['session-storage']?.resolution?.conviction).toBe('leaning');
 
-    // Approve and close -> further feedback and rounds must be rejected
+    // Approve -> further feedback and rounds must be rejected even before close
     await recordFeedback(
       created.sessionId,
       {
@@ -363,7 +363,6 @@ describe('session state lifecycle', () => {
       },
       tempHome,
     );
-    await closeSession(created.sessionId, 'Done', tempHome);
     await expect(
       recordFeedback(
         created.sessionId,
@@ -377,5 +376,11 @@ describe('session state lifecycle', () => {
         tempHome,
       ),
     ).rejects.toThrow(ValidationError);
+
+    // After close, edits remain blocked
+    await closeSession(created.sessionId, 'Done', tempHome);
+    await expect(addRound(created.sessionId, makeRoundTwoDeltaDraft(), tempHome)).rejects.toThrow(
+      ValidationError,
+    );
   });
 });

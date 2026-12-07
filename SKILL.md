@@ -89,9 +89,7 @@ Every slide shares:
 Publish Round 1 (prefer `--stdin` or a session-scoped temp file so concurrent sessions never collide):
 
 ```sh
-<skill-dir>/bin/draw-it-out round add <session-id> --stdin <<'EOF'
-{ ... }
-EOF
+<skill-dir>/bin/draw-it-out round add <session-id> --stdin < <round-1-payload.json>
 ```
 
 If validation fails, fix every reported issue and re-run `round add`.
@@ -107,8 +105,9 @@ Start (or reuse) the loopback server for the session:
 ```
 
 _(Omit `--open` in remote/headless environments where the user opens the URL manually. Because the
-server binds strictly to `127.0.0.1`, remote users should forward the printed port, e.g.
-`ssh -L <port>:127.0.0.1:<port> <host>`, or use their environment's port-forwarding preview.)_
+server binds strictly to `127.0.0.1` and enforces `Host`/`Origin` matching `127.0.0.1:<port>` or
+`localhost:<port>`, remote users should use a local loopback tunnel such as
+`ssh -L <port>:127.0.0.1:<port> <host>` rather than a public-hostname proxy.)_
 
 1. Give the user the printed `http://127.0.0.1:<port>/?token=...` link in a brief 2–3 line message.
    **Do not paste the slide contents into chat** — let the visual deck do its job.
@@ -149,9 +148,7 @@ For each `status: "feedback"` submission:
    `deltaSummary` and `changesFromPriorRound` on any updated `mental-model` slide:
 
 ```sh
-<skill-dir>/bin/draw-it-out round add <session-id> --stdin <<'EOF'
-{ ... }
-EOF
+<skill-dir>/bin/draw-it-out round add <session-id> --stdin < <round-2-payload.json>
 ```
 
 The open browser tab refreshes live over SSE and jumps to the new round automatically. Immediately

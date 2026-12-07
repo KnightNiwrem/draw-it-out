@@ -300,11 +300,16 @@ describe('CLI portability under Node.js 22 native TypeScript execution', () => {
       const internalStatePath = path.join(tempHome, 'sessions', created.sessionId, 'state.json');
       await expect(
         runNodeCli(['export', created.sessionId, '--out', internalStatePath]),
-      ).rejects.toThrow();
+      ).rejects.toThrow(/--out cannot write inside the internal session storage/);
 
-      // Unknown flags and invalid ports must fail explicitly
-      await expect(runNodeCli(['list', '--unknown-flag'])).rejects.toThrow();
-      await expect(runNodeCli(['serve', created.sessionId, '--port', '99999'])).rejects.toThrow();
+      // Unknown flags (long & short) and invalid ports must fail explicitly
+      await expect(runNodeCli(['list', '--unknown-flag'])).rejects.toThrow(
+        /Unknown option: --unknown-flag/,
+      );
+      await expect(runNodeCli(['list', '-x'])).rejects.toThrow(/Unknown option: -x/);
+      await expect(runNodeCli(['serve', created.sessionId, '--port', '99999'])).rejects.toThrow(
+        /--port must be an integer between 0 and 65535/,
+      );
     } finally {
       const closed = JSON.parse(await runNodeCli(['close', created.sessionId])) as {
         serverStopped: boolean;

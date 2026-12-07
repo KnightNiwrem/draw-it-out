@@ -978,7 +978,8 @@ function validatePersistedRounds(rawRounds: unknown, issues: string[]): void {
       !isRecord(round) ||
       typeof round.roundNumber !== 'number' ||
       !Number.isInteger(round.roundNumber) ||
-      !Array.isArray(round.slides)
+      !Array.isArray(round.slides) ||
+      !round.slides.every((slide) => isRecord(slide) && typeof slide.id === 'string')
     ) {
       issues.push(`session.rounds[${i}] is malformed`);
     }
@@ -995,7 +996,8 @@ function validatePersistedDecisions(rawDecisions: unknown, issues: string[]): vo
       !isRecord(decision) ||
       typeof decision.doorType !== 'string' ||
       !DOOR_TYPES.has(decision.doorType) ||
-      !Array.isArray(decision.options)
+      !Array.isArray(decision.options) ||
+      !decision.options.every((opt) => isRecord(opt) && typeof opt.id === 'string')
     ) {
       issues.push(`session.decisions["${id}"] is malformed`);
     }
@@ -1050,6 +1052,19 @@ export function validateSessionState(input: unknown): SessionState {
   return input as unknown as SessionState;
 }
 
+function isLoopbackServerUrl(rawUrl: string, expectedPort: number): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    return (
+      parsed.protocol === 'http:' &&
+      (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost') &&
+      Number(parsed.port) === expectedPort
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function parseServerMetadata(input: unknown): ServerMetadata | undefined {
   if (!isRecord(input)) {
     return undefined;
@@ -1068,7 +1083,7 @@ export function parseServerMetadata(input: unknown): ServerMetadata | undefined 
     typeof token !== 'string' ||
     token.length === 0 ||
     typeof url !== 'string' ||
-    url.length === 0 ||
+    !isLoopbackServerUrl(url, port) ||
     typeof startedAt !== 'string' ||
     startedAt.length === 0
   ) {

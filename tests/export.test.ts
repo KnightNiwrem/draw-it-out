@@ -67,8 +67,12 @@ describe('compileLivingDecisionLedger', () => {
       {
         roundNumber: 2,
         intent: 'approve',
-        overallNote: 'Ship with feature flag enabled\n## Do not treat as heading',
-        slideComments: [{ slideId: 'delta-model', comment: 'Double-check shutdown timeout' }],
+        overallNote:
+          'Ship with feature flag enabled\n## Do not treat as heading\r## Nor CR heading',
+        slideComments: [
+          { slideId: 'delta-model', comment: 'Double-check shutdown timeout' },
+          { slideId: 'decision-idle-policy', comment: '', requestDeepDive: true },
+        ],
         decisionResponses: [
           {
             decisionId: 'session-storage',
@@ -89,9 +93,14 @@ describe('compileLivingDecisionLedger', () => {
     const markdown = compileLivingDecisionLedger(session);
     expect(markdown).not.toContain('## High-Stakes Tensions');
     expect(markdown).toContain('## Approval Notes & Conditions');
-    expect(markdown).toContain('Ship with feature flag enabled ## Do not treat as heading');
+    expect(markdown).toContain(
+      'Ship with feature flag enabled ## Do not treat as heading ## Nor CR heading',
+    );
     expect(markdown).toContain('Double-check shutdown timeout');
+    expect(markdown).toContain('- **Slide `decision-idle-policy`:** Requested deeper follow-up\n');
+    expect(markdown).not.toContain('Requested deeper follow-up _(requested deeper follow-up)_');
     expect(markdown).not.toContain('\n## Do not treat as heading');
+    expect(markdown).not.toContain('\r');
     expect(markdown).toContain('### Session Storage Location (`session-storage`)');
     expect(markdown).toContain('### Server Idle Shutdown Policy (`idle-policy`)');
     expect(markdown).toContain('[Promoted -> `idle-policy`]');

@@ -1088,15 +1088,30 @@
         return `draw-it-out:draft:${sessionId}:r${roundNumber}`;
       }
 
+      function normalizeDecisionResponse(resp) {
+        if (!resp || typeof resp !== 'object') return resp;
+        const hasChoice =
+          Boolean(resp.selectedOptionId) || Boolean(resp.customDirection && String(resp.customDirection).trim());
+        if (resp.conviction !== 'open' && !hasChoice) {
+          return { ...resp, conviction: 'open' };
+        }
+        return resp;
+      }
+
       function loadDraftForRound(sessionId, roundNumber) {
         try {
           const raw = localStorage.getItem(draftStorageKey(sessionId, roundNumber));
           if (!raw) return createEmptyDraft();
           const parsed = JSON.parse(raw);
+          const rawDecisions = createDict(parsed.decisionResponses);
+          const decisionResponses = Object.create(null);
+          for (const [id, resp] of Object.entries(rawDecisions)) {
+            decisionResponses[id] = normalizeDecisionResponse(resp);
+          }
           return {
             overallNote: typeof parsed.overallNote === 'string' ? parsed.overallNote : '',
             slideComments: createDict(parsed.slideComments),
-            decisionResponses: createDict(parsed.decisionResponses),
+            decisionResponses,
             assumptionChallenges: createDict(parsed.assumptionChallenges),
           };
         } catch {
@@ -2146,11 +2161,11 @@
           if (!response.ok) {
             throw new Error(data.error || 'Failed to submit feedback');
           }
-          if (
-            state.selectedRoundNumber === submittedRoundNumber &&
-            state.draftRevision === submittedRevision
-          ) {
+          const stillOnSubmittedRound = state.selectedRoundNumber === submittedRoundNumber;
+          if (!stillOnSubmittedRound || state.draftRevision === submittedRevision) {
             clearDraftForRound(submittedSessionId, submittedRoundNumber);
+          }
+          if (stillOnSubmittedRound && state.draftRevision === submittedRevision) {
             state.draft = createEmptyDraft();
             state.draftRevision++;
             els.overallNoteInput.value = '';

@@ -48,18 +48,11 @@ interface ParsedArgs {
   readonly flags: ReadonlyMap<string, string | true>;
 }
 
-function isKnownFlagToken(token: string | undefined): boolean {
+function isFlagBoundaryToken(token: string | undefined): boolean {
   if (token === undefined) {
     return false;
   }
-  if (token === '--' || token === '-h') {
-    return true;
-  }
-  if (!token.startsWith('--')) {
-    return false;
-  }
-  const flagName = token.slice(2).split('=')[0] ?? '';
-  return BOOLEAN_FLAGS.has(flagName) || VALUE_FLAGS.has(flagName);
+  return token === '--' || token === '-h' || token.startsWith('--');
 }
 
 function parseArgs(argv: readonly string[]): ParsedArgs {
@@ -72,7 +65,7 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
     if (arg === undefined) {
       continue;
     }
-    if (endOfFlags || !arg.startsWith('-')) {
+    if (endOfFlags || !arg.startsWith('-') || arg === '-') {
       positionals.push(arg);
       continue;
     }
@@ -85,8 +78,7 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
       continue;
     }
     if (!arg.startsWith('--')) {
-      positionals.push(arg);
-      continue;
+      throw new ValidationError([`Unknown option: ${arg}`]);
     }
 
     const eqIndex = arg.indexOf('=');
@@ -109,7 +101,7 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
     }
 
     const next = argv[i + 1];
-    if (next === undefined || isKnownFlagToken(next)) {
+    if (next === undefined || isFlagBoundaryToken(next)) {
       throw new ValidationError([`Option --${key} requires a value`]);
     }
     flags.set(key, next);
@@ -434,6 +426,9 @@ async function handleWait(args: ParsedArgs, homeDir?: string): Promise<void> {
 
     const session = await loadSession(sessionId, homeDir);
     if (isSessionClosed(session)) {
+      if (session.submissions.some((item) => !item.acknowledgedAt)) {
+        continue;
+      }
       const outcome: WaitOutcome = { status: 'closed', reason: 'Session was closed' };
       printJson(outcome);
       return;
@@ -481,35 +476,42 @@ async function handleFeedback(args: ParsedArgs, homeDir?: string): Promise<void>
   printJson({ sessionId, latest });
 }
 
-async function assertSafeExportPath(
+async function resolvePhysicalPath(targetPath: string): Promise<string> {
+  const missingSegments: string[] = [];
+  let cursor = path.resolve(targetPath);
+
+  while (true) {
+    try {
+      const real = await fs.realpath(cursor);
+      return missingSegments.length > 0 ? path.join(real, ...missingSegments.reverse()) : real;
+    } catch {
+      const parent = path.dirname(cursor);
+      if (parent === cursor) {
+        return path.resolve(targetPath);
+      }
+      missingSegments.push(path.basename(cursor));
+      cursor = parent;
+    }
+  }
+}
+
+async function resolveSafeExportPath(
   resolvedOut: string,
   sessionId: string,
   homeDir?: string,
-): Promise<void> {
+): Promise<string> {
   const paths = getSessionPaths(sessionId, homeDir);
-  let realSessionsRoot: string;
-  try {
-    realSessionsRoot = await fs.realpath(paths.rootDir);
-  } catch {
-    realSessionsRoot = path.resolve(paths.rootDir);
-  }
+  const realSessionsRoot = await resolvePhysicalPath(paths.rootDir);
+  const physicalTarget = await resolvePhysicalPath(resolvedOut);
 
-  let checkTarget = resolvedOut;
-  try {
-    checkTarget = await fs.realpath(resolvedOut);
-  } catch {
-    try {
-      const realParent = await fs.realpath(path.dirname(resolvedOut));
-      checkTarget = path.join(realParent, path.basename(resolvedOut));
-    } catch {
-      checkTarget = resolvedOut;
-    }
-  }
-
-  const relative = path.relative(realSessionsRoot, checkTarget);
-  if (relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative))) {
+  const relative = path.relative(realSessionsRoot, physicalTarget);
+  if (
+    relative === '' ||
+    (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative))
+  ) {
     throw new ValidationError(['--out cannot write inside the internal session storage directory']);
   }
+  return physicalTarget;
 }
 
 async function handleExport(args: ParsedArgs, homeDir?: string): Promise<void> {
@@ -522,12 +524,12 @@ async function handleExport(args: ParsedArgs, homeDir?: string): Promise<void> {
   const outPath = getStringFlag(args, 'out');
   if (outPath) {
     const resolvedOut = path.resolve(outPath);
-    await assertSafeExportPath(resolvedOut, sessionId, homeDir);
-    await writeTextAtomic(resolvedOut, markdown, 0o644);
-    await markLedgerExported(sessionId, resolvedOut, homeDir);
+    const writeTarget = await resolveSafeExportPath(resolvedOut, sessionId, homeDir);
+    await writeTextAtomic(writeTarget, markdown, 0o644);
+    await markLedgerExported(sessionId, writeTarget, homeDir);
     printJson({
       sessionId,
-      outPath: resolvedOut,
+      outPath: writeTarget,
       bytes: Buffer.byteLength(markdown, 'utf8'),
       highStakesTensionIds: getHighStakesTensions(session).map((decision) => decision.id),
     });

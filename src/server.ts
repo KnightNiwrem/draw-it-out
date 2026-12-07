@@ -136,10 +136,6 @@ async function readStateSignature(statePath: string): Promise<string | undefined
   }
 }
 
-function sessionPayloadKey(session: SessionState): string {
-  return `${session.updatedAt}|${session.phase}|${session.closedAt ?? ''}|${session.rounds.length}|${session.submissions.length}`;
-}
-
 export async function startSessionServer(
   options: StartServerOptions,
 ): Promise<RunningSessionServer> {
@@ -154,7 +150,7 @@ export async function startSessionServer(
   let actualPort = options.port ?? 0;
   let lastActivityAt = Date.now();
   let lastStateSignature = (await readStateSignature(sessionPaths.statePath)) ?? '';
-  let lastBroadcastKey = sessionPayloadKey(initialSession);
+  let lastBroadcastPayload = JSON.stringify(buildClientPayload(initialSession));
   let pollInFlight = false;
   let closed = false;
 
@@ -164,12 +160,12 @@ export async function startSessionServer(
     }
     try {
       const session = preloaded ?? (await loadSession(options.sessionId, options.homeDir));
-      const key = sessionPayloadKey(session);
-      if (key === lastBroadcastKey) {
+      const serialized = JSON.stringify(buildClientPayload(session));
+      if (serialized === lastBroadcastPayload) {
         return true;
       }
-      lastBroadcastKey = key;
-      const payload = `event: state\ndata: ${JSON.stringify(buildClientPayload(session))}\n\n`;
+      lastBroadcastPayload = serialized;
+      const payload = `event: state\ndata: ${serialized}\n\n`;
       for (const client of sseClients) {
         if (!client.writableEnded && !client.destroyed) {
           client.write(payload);
@@ -265,9 +261,11 @@ export async function startSessionServer(
       }
       sendJson(res, 200, { ok: true, sessionId: options.sessionId });
       setImmediate(() => {
-        void close().then(() => {
-          options.onShutdown?.();
-        });
+        void close()
+          .catch(() => {})
+          .finally(() => {
+            options.onShutdown?.();
+          });
       });
       return;
     }
@@ -340,6 +338,7 @@ export async function startSessionServer(
     await writeServerMetadata(metadata, options.homeDir);
   } catch (error) {
     server.close();
+    server.closeAllConnections?.();
     throw error;
   }
 
@@ -351,19 +350,24 @@ export async function startSessionServer(
     void (async () => {
       try {
         if (sseClients.size > 0) {
-          const signature = await readStateSignature(sessionPaths.statePath);
-          if (signature && signature !== lastStateSignature) {
-            const ok = await broadcastState();
-            if (ok) {
-              lastStateSignature = signature;
+          try {
+            const signature = await readStateSignature(sessionPaths.statePath);
+            if (signature && signature !== lastStateSignature) {
+              const ok = await broadcastState();
+              if (ok) {
+                lastStateSignature = signature;
+              }
             }
+          } catch {
+            // Ignore transient polling errors.
           }
         } else if (idleTimeoutMs > 0 && Date.now() - lastActivityAt >= idleTimeoutMs) {
-          await close();
-          options.onIdleShutdown?.();
+          try {
+            await close();
+          } finally {
+            options.onIdleShutdown?.();
+          }
         }
-      } catch {
-        // Ignore transient polling errors.
       } finally {
         pollInFlight = false;
       }

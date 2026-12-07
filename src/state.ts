@@ -103,9 +103,17 @@ export async function writeTextAtomic(
 ): Promise<void> {
   const dir = path.dirname(targetPath);
   await fs.mkdir(dir, { recursive: true, mode: mode === 0o600 ? 0o700 : 0o755 });
+  const existingMode = await fs
+    .stat(targetPath)
+    .then((stat) => stat.mode & 0o777)
+    .catch(() => undefined);
+  const fileMode = existingMode ?? mode;
   const tmpPath = `${targetPath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
   try {
-    await fs.writeFile(tmpPath, content, { encoding: 'utf8', mode });
+    await fs.writeFile(tmpPath, content, { encoding: 'utf8', mode: 0o600 });
+    if (fileMode !== 0o600) {
+      await fs.chmod(tmpPath, fileMode);
+    }
     await fs.rename(tmpPath, targetPath);
   } catch (error) {
     await fs.unlink(tmpPath).catch(() => {});
@@ -137,10 +145,10 @@ async function tryBreakStaleLock(lockPath: string): Promise<boolean> {
     if (Number.isInteger(pid) && pid > 0 && isProcessAlive(pid)) {
       return false;
     }
-    await fs.unlink(lockPath).catch(() => {});
+    await fs.unlink(lockPath);
     return true;
-  } catch {
-    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT';
   }
 }
 
@@ -152,33 +160,42 @@ async function withSessionLock<T>(
   const paths = getSessionPaths(sessionId, homeDir);
   const lockPath = path.join(paths.sessionDir, '.lock');
   const ownerToken = `${process.pid}:${crypto.randomBytes(6).toString('hex')}`;
+  const tmpLockPath = `${lockPath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
   const deadline = Date.now() + LOCK_TIMEOUT_MS;
 
-  while (true) {
-    try {
-      const handle = await fs.open(lockPath, 'wx', 0o600);
-      try {
-        await handle.writeFile(ownerToken, 'utf8');
-      } finally {
-        await handle.close();
-      }
-      break;
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code === 'ENOENT') {
-        throw new Error(`Session "${sessionId}" not found in ${paths.rootDir}`);
-      }
-      if (code !== 'EEXIST') {
-        throw error;
-      }
-      if (await tryBreakStaleLock(lockPath)) {
-        continue;
-      }
-      if (Date.now() >= deadline) {
-        throw new Error(`Timed out waiting for lock on session "${sessionId}"`);
-      }
-      await new Promise((resolve) => setTimeout(resolve, LOCK_RETRY_MS));
+  try {
+    await fs.writeFile(tmpLockPath, ownerToken, { encoding: 'utf8', mode: 0o600 });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      throw new Error(`Session "${sessionId}" not found in ${paths.rootDir}`);
     }
+    throw error;
+  }
+
+  try {
+    while (true) {
+      try {
+        await fs.link(tmpLockPath, lockPath);
+        break;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === 'ENOENT') {
+          throw new Error(`Session "${sessionId}" not found in ${paths.rootDir}`);
+        }
+        if (code !== 'EEXIST') {
+          throw error;
+        }
+        if (Date.now() >= deadline) {
+          throw new Error(`Timed out waiting for lock on session "${sessionId}"`);
+        }
+        const brokeStale = await tryBreakStaleLock(lockPath);
+        if (!brokeStale) {
+          await new Promise((resolve) => setTimeout(resolve, LOCK_RETRY_MS));
+        }
+      }
+    }
+  } finally {
+    await fs.unlink(tmpLockPath).catch(() => {});
   }
 
   try {
@@ -363,7 +380,7 @@ function reconcileDecisionResolution(
   const nextOption = next.options.find((opt) => opt.id === prior.selectedOptionId);
   const prevOption = existing.options.find((opt) => opt.id === prior.selectedOptionId);
   const optionChangedOrRemoved =
-    !nextOption || (prevOption && !optionsMatch(prevOption, nextOption));
+    !nextOption || !prevOption || !optionsMatch(prevOption, nextOption);
 
   if (!optionChangedOrRemoved) {
     return prior;
