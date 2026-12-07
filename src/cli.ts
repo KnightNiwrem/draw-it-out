@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -9,50 +10,110 @@ import {
   clearServerMetadata,
   closeSession,
   createSession,
+  getSessionPaths,
   listSessions,
   loadSession,
   markLedgerExported,
   popUnacknowledgedSubmission,
   readServerMetadata,
   summarizeSession,
+  writeTextAtomic,
 } from './state.ts';
-import { getHighStakesTensions, type ServerMetadata, type WaitOutcome } from './types.ts';
+import {
+  getHighStakesTensions,
+  isSessionClosed,
+  type ServerMetadata,
+  type WaitOutcome,
+} from './types.ts';
 import { ValidationError } from './validate.ts';
 
 const CLI_FILE_PATH = fileURLToPath(import.meta.url);
 const WAIT_POLL_MS = 250;
+
+const BOOLEAN_FLAGS: ReadonlySet<string> = new Set(['open', 'foreground', 'all', 'stdin', 'help']);
+const VALUE_FLAGS: ReadonlySet<string> = new Set([
+  'home',
+  'title',
+  'workspace',
+  'file',
+  'port',
+  'idle-minutes',
+  'timeout',
+  'out',
+  'reason',
+]);
 
 interface ParsedArgs {
   readonly positionals: readonly string[];
   readonly flags: ReadonlyMap<string, string | true>;
 }
 
+function isKnownFlagToken(token: string | undefined): boolean {
+  if (token === undefined) {
+    return false;
+  }
+  if (token === '--' || token === '-h') {
+    return true;
+  }
+  if (!token.startsWith('--')) {
+    return false;
+  }
+  const flagName = token.slice(2).split('=')[0] ?? '';
+  return BOOLEAN_FLAGS.has(flagName) || VALUE_FLAGS.has(flagName);
+}
+
 function parseArgs(argv: readonly string[]): ParsedArgs {
   const positionals: string[] = [];
   const flags = new Map<string, string | true>();
+  let endOfFlags = false;
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
-    if (!arg) {
+    if (arg === undefined) {
       continue;
     }
-    if (arg.startsWith('--')) {
-      const eqIndex = arg.indexOf('=');
-      if (eqIndex !== -1) {
-        flags.set(arg.slice(2, eqIndex), arg.slice(eqIndex + 1));
-      } else {
-        const key = arg.slice(2);
-        const next = argv[i + 1];
-        if (next && !next.startsWith('--')) {
-          flags.set(key, next);
-          i++;
-        } else {
-          flags.set(key, true);
-        }
-      }
-    } else {
+    if (endOfFlags || !arg.startsWith('-')) {
       positionals.push(arg);
+      continue;
     }
+    if (arg === '--') {
+      endOfFlags = true;
+      continue;
+    }
+    if (arg === '-h') {
+      flags.set('help', true);
+      continue;
+    }
+    if (!arg.startsWith('--')) {
+      positionals.push(arg);
+      continue;
+    }
+
+    const eqIndex = arg.indexOf('=');
+    const key = eqIndex !== -1 ? arg.slice(2, eqIndex) : arg.slice(2);
+    const inlineValue = eqIndex !== -1 ? arg.slice(eqIndex + 1) : undefined;
+
+    if (BOOLEAN_FLAGS.has(key)) {
+      if (inlineValue !== undefined) {
+        throw new ValidationError([`Flag --${key} does not accept a value`]);
+      }
+      flags.set(key, true);
+      continue;
+    }
+    if (!VALUE_FLAGS.has(key)) {
+      throw new ValidationError([`Unknown option: --${key}`]);
+    }
+    if (inlineValue !== undefined) {
+      flags.set(key, inlineValue);
+      continue;
+    }
+
+    const next = argv[i + 1];
+    if (next === undefined || isKnownFlagToken(next)) {
+      throw new ValidationError([`Option --${key} requires a value`]);
+    }
+    flags.set(key, next);
+    i++;
   }
 
   return { positionals, flags };
@@ -73,6 +134,14 @@ function getNumberFlag(args: ParsedArgs, name: string, fallback: number): number
     throw new ValidationError([`--${name} must be a non-negative number`]);
   }
   return parsed;
+}
+
+function getPortFlag(args: ParsedArgs): number {
+  const port = getNumberFlag(args, 'port', 0);
+  if (!Number.isInteger(port) || port < 0 || port > 65535) {
+    throw new ValidationError(['--port must be an integer between 0 and 65535']);
+  }
+  return port;
 }
 
 function hasFlag(args: ParsedArgs, name: string): boolean {
@@ -109,6 +178,23 @@ async function isServerHealthy(metadata: ServerMetadata): Promise<boolean> {
       headers: { 'X-Session-Token': metadata.token },
       signal: AbortSignal.timeout(1500),
     });
+    if (!response.ok) {
+      return false;
+    }
+    const payload = (await response.json()) as { ok?: unknown; sessionId?: unknown };
+    return payload.ok === true && payload.sessionId === metadata.sessionId;
+  } catch {
+    return false;
+  }
+}
+
+async function requestServerShutdown(metadata: ServerMetadata): Promise<boolean> {
+  try {
+    const response = await fetch(`http://127.0.0.1:${metadata.port}/api/shutdown`, {
+      method: 'POST',
+      headers: { 'X-Session-Token': metadata.token },
+      signal: AbortSignal.timeout(1500),
+    });
     return response.ok;
   } catch {
     return false;
@@ -123,6 +209,9 @@ function openUrlInBrowser(url: string): void {
     const child = spawn(command, commandArgs, {
       detached: true,
       stdio: 'ignore',
+    });
+    child.on('error', () => {
+      // Non-fatal in headless environments without a desktop opener.
     });
     child.unref();
   } catch {
@@ -176,6 +265,10 @@ async function handleRoundAdd(args: ParsedArgs, homeDir?: string): Promise<void>
     throw new ValidationError(['round add requires <session-id>']);
   }
   const filePath = getStringFlag(args, 'file');
+  const useStdin = hasFlag(args, 'stdin');
+  if (filePath && useStdin) {
+    throw new ValidationError(['round add accepts either --file <path> or --stdin, not both']);
+  }
   const rawText = filePath
     ? await fs.readFile(path.resolve(filePath), 'utf8')
     : await readStdinText();
@@ -198,12 +291,69 @@ async function handleRoundAdd(args: ParsedArgs, homeDir?: string): Promise<void>
   });
 }
 
+async function spawnBackgroundServer(options: {
+  readonly sessionId: string;
+  readonly port: number;
+  readonly idleMinutes: number;
+  readonly homeDir?: string;
+}): Promise<ServerMetadata> {
+  const childArgs: string[] = [];
+  if (process.execArgv.includes('--experimental-strip-types')) {
+    childArgs.push('--experimental-strip-types');
+  }
+  childArgs.push(
+    CLI_FILE_PATH,
+    'serve',
+    options.sessionId,
+    '--foreground',
+    '--port',
+    String(options.port),
+    '--idle-minutes',
+    String(options.idleMinutes),
+  );
+  if (options.homeDir) {
+    childArgs.push('--home', options.homeDir);
+  }
+
+  let childExited: number | null = null;
+  let spawnError: Error | undefined;
+  const child = spawn(process.execPath, childArgs, {
+    detached: true,
+    stdio: 'ignore',
+    env: process.env,
+  });
+  child.once('error', (error) => {
+    spawnError = error;
+  });
+  child.once('exit', (code) => {
+    childExited = code ?? 1;
+  });
+  child.unref();
+
+  const deadline = Date.now() + 8000;
+  while (Date.now() < deadline) {
+    if (spawnError) {
+      throw new Error(`Failed to spawn background server: ${spawnError.message}`);
+    }
+    if (childExited !== null) {
+      throw new Error(`Background server exited prematurely (code ${childExited})`);
+    }
+    const metadata = await readServerMetadata(options.sessionId, options.homeDir);
+    if (metadata && metadata.pid === child.pid && (await isServerHealthy(metadata))) {
+      return metadata;
+    }
+    await sleep(100);
+  }
+
+  throw new Error('Timed out waiting for background server to start');
+}
+
 async function handleServe(args: ParsedArgs, homeDir?: string): Promise<void> {
   const sessionId = args.positionals[1];
   if (!sessionId) {
     throw new ValidationError(['serve requires <session-id>']);
   }
-  const port = getNumberFlag(args, 'port', 0);
+  const port = getPortFlag(args);
   const idleMinutes = getNumberFlag(args, 'idle-minutes', 30);
   const foreground = hasFlag(args, 'foreground');
   const shouldOpen = hasFlag(args, 'open');
@@ -220,7 +370,13 @@ async function handleServe(args: ParsedArgs, homeDir?: string): Promise<void> {
       onIdleShutdown: () => {
         process.exit(0);
       },
+      onShutdown: () => {
+        process.exit(0);
+      },
     });
+    if (shouldOpen) {
+      openUrlInBrowser(running.metadata.url);
+    }
     printJson(running.metadata);
 
     const shutdown = async (): Promise<void> => {
@@ -246,48 +402,14 @@ async function handleServe(args: ParsedArgs, homeDir?: string): Promise<void> {
   }
 
   if (existing) {
-    await clearServerMetadata(sessionId, homeDir);
+    await clearServerMetadata(sessionId, homeDir, existing.pid);
   }
 
-  const childArgs: string[] = [];
-  if (process.execArgv.includes('--experimental-strip-types')) {
-    childArgs.push('--experimental-strip-types');
+  const metadata = await spawnBackgroundServer({ sessionId, port, idleMinutes, homeDir });
+  if (shouldOpen) {
+    openUrlInBrowser(metadata.url);
   }
-  childArgs.push(
-    CLI_FILE_PATH,
-    'serve',
-    sessionId,
-    '--foreground',
-    '--port',
-    String(port),
-    '--idle-minutes',
-    String(idleMinutes),
-  );
-  if (homeDir) {
-    childArgs.push('--home', homeDir);
-  }
-
-  const child = spawn(process.execPath, childArgs, {
-    detached: true,
-    stdio: 'ignore',
-    env: process.env,
-  });
-  child.unref();
-
-  const deadline = Date.now() + 8000;
-  while (Date.now() < deadline) {
-    const metadata = await readServerMetadata(sessionId, homeDir);
-    if (metadata && metadata.pid === child.pid && (await isServerHealthy(metadata))) {
-      if (shouldOpen) {
-        openUrlInBrowser(metadata.url);
-      }
-      printJson({ ...metadata, reused: false });
-      return;
-    }
-    await sleep(100);
-  }
-
-  throw new Error('Timed out waiting for background server to start');
+  printJson({ ...metadata, reused: false });
 }
 
 async function handleWait(args: ParsedArgs, homeDir?: string): Promise<void> {
@@ -311,7 +433,7 @@ async function handleWait(args: ParsedArgs, homeDir?: string): Promise<void> {
     }
 
     const session = await loadSession(sessionId, homeDir);
-    if (session.phase === 'closed') {
+    if (isSessionClosed(session)) {
       const outcome: WaitOutcome = { status: 'closed', reason: 'Session was closed' };
       printJson(outcome);
       return;
@@ -359,6 +481,37 @@ async function handleFeedback(args: ParsedArgs, homeDir?: string): Promise<void>
   printJson({ sessionId, latest });
 }
 
+async function assertSafeExportPath(
+  resolvedOut: string,
+  sessionId: string,
+  homeDir?: string,
+): Promise<void> {
+  const paths = getSessionPaths(sessionId, homeDir);
+  let realSessionsRoot: string;
+  try {
+    realSessionsRoot = await fs.realpath(paths.rootDir);
+  } catch {
+    realSessionsRoot = path.resolve(paths.rootDir);
+  }
+
+  let checkTarget = resolvedOut;
+  try {
+    checkTarget = await fs.realpath(resolvedOut);
+  } catch {
+    try {
+      const realParent = await fs.realpath(path.dirname(resolvedOut));
+      checkTarget = path.join(realParent, path.basename(resolvedOut));
+    } catch {
+      checkTarget = resolvedOut;
+    }
+  }
+
+  const relative = path.relative(realSessionsRoot, checkTarget);
+  if (relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative))) {
+    throw new ValidationError(['--out cannot write inside the internal session storage directory']);
+  }
+}
+
 async function handleExport(args: ParsedArgs, homeDir?: string): Promise<void> {
   const sessionId = args.positionals[1];
   if (!sessionId) {
@@ -369,8 +522,8 @@ async function handleExport(args: ParsedArgs, homeDir?: string): Promise<void> {
   const outPath = getStringFlag(args, 'out');
   if (outPath) {
     const resolvedOut = path.resolve(outPath);
-    await fs.mkdir(path.dirname(resolvedOut), { recursive: true });
-    await fs.writeFile(resolvedOut, markdown, 'utf8');
+    await assertSafeExportPath(resolvedOut, sessionId, homeDir);
+    await writeTextAtomic(resolvedOut, markdown, 0o644);
     await markLedgerExported(sessionId, resolvedOut, homeDir);
     printJson({
       sessionId,
@@ -392,15 +545,22 @@ async function handleClose(args: ParsedArgs, homeDir?: string): Promise<void> {
   const serverMeta = await readServerMetadata(sessionId, homeDir);
   let serverStopped = false;
 
-  if (serverMeta && isProcessAlive(serverMeta.pid)) {
-    try {
-      process.kill(serverMeta.pid, 'SIGTERM');
-      serverStopped = true;
-    } catch {
-      serverStopped = false;
+  if (serverMeta) {
+    const shutdownAccepted = await requestServerShutdown(serverMeta);
+    if (shutdownAccepted) {
+      const waitDeadline = Date.now() + 1500;
+      while (Date.now() < waitDeadline && (await isServerHealthy(serverMeta))) {
+        await sleep(50);
+      }
+      serverStopped = !(await isServerHealthy(serverMeta));
+      if (serverStopped) {
+        await clearServerMetadata(sessionId, homeDir, serverMeta.pid);
+      }
+    } else if (!(await isServerHealthy(serverMeta))) {
+      // Stale metadata from a dead or recycled PID — clear without signalling unrelated processes.
+      await clearServerMetadata(sessionId, homeDir, serverMeta.pid);
     }
   }
-  await clearServerMetadata(sessionId, homeDir);
   const session = await closeSession(sessionId, reason, homeDir);
   printJson({
     sessionId: session.sessionId,
@@ -415,7 +575,14 @@ async function handleList(homeDir?: string): Promise<void> {
 }
 
 export async function runCli(argv: readonly string[]): Promise<number> {
-  const args = parseArgs(argv);
+  let args: ParsedArgs;
+  try {
+    args = parseArgs(argv);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    process.stderr.write(`${message}\n`);
+    return 1;
+  }
   const command = args.positionals[0];
   const homeDir = getStringFlag(args, 'home');
 
@@ -466,8 +633,17 @@ export async function runCli(argv: readonly string[]): Promise<number> {
   }
 }
 
+function resolveRealPathSafe(filePath: string): string {
+  try {
+    return fsSync.realpathSync(filePath);
+  } catch {
+    return path.resolve(filePath);
+  }
+}
+
 const isEntrypoint =
-  process.argv[1] !== undefined && path.resolve(process.argv[1]) === path.resolve(CLI_FILE_PATH);
+  process.argv[1] !== undefined &&
+  resolveRealPathSafe(process.argv[1]) === resolveRealPathSafe(CLI_FILE_PATH);
 
 if (isEntrypoint) {
   runCli(process.argv.slice(2)).then((exitCode) => {

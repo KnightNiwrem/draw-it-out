@@ -1,5 +1,4 @@
 ---
-
 name: code-quality
 description: Evaluate and improve code quality using Fallow analysis and evidence-based triage. Use for code-quality reviews, cleanup, and refactoring; documentation-only edits do not need this workflow.
 ---

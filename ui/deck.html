@@ -994,15 +994,27 @@
         selectedRoundNumber: null,
         selectedSlideIndex: 0,
         draft: createEmptyDraft(),
+        draftRevision: 0,
+        lastSessionSignature: '',
         submitting: false,
       };
+
+      function createDict(source) {
+        const dict = Object.create(null);
+        if (source && typeof source === 'object' && !Array.isArray(source)) {
+          for (const [key, value] of Object.entries(source)) {
+            dict[key] = value;
+          }
+        }
+        return dict;
+      }
 
       function createEmptyDraft() {
         return {
           overallNote: '',
-          slideComments: {},
-          decisionResponses: {},
-          assumptionChallenges: {},
+          slideComments: Object.create(null),
+          decisionResponses: Object.create(null),
+          assumptionChallenges: Object.create(null),
         };
       }
 
@@ -1036,16 +1048,24 @@
         toast: document.getElementById('toast'),
       };
 
-      // Theme persistence
-      const savedTheme = localStorage.getItem('draw-it-out:theme');
-      if (savedTheme === 'dark' || savedTheme === 'light') {
-        document.documentElement.setAttribute('data-theme', savedTheme);
+      // Theme persistence (optional if browser blocks storage)
+      try {
+        const savedTheme = localStorage.getItem('draw-it-out:theme');
+        if (savedTheme === 'dark' || savedTheme === 'light') {
+          document.documentElement.setAttribute('data-theme', savedTheme);
+        }
+      } catch {
+        // Ignore blocked storage.
       }
       els.themeToggle.addEventListener('click', () => {
         const current = document.documentElement.getAttribute('data-theme');
         const next = current === 'dark' ? 'light' : 'dark';
         document.documentElement.setAttribute('data-theme', next);
-        localStorage.setItem('draw-it-out:theme', next);
+        try {
+          localStorage.setItem('draw-it-out:theme', next);
+        } catch {
+          // Ignore blocked storage.
+        }
       });
 
       function showToast(message) {
@@ -1075,9 +1095,9 @@
           const parsed = JSON.parse(raw);
           return {
             overallNote: typeof parsed.overallNote === 'string' ? parsed.overallNote : '',
-            slideComments: parsed.slideComments && typeof parsed.slideComments === 'object' ? parsed.slideComments : {},
-            decisionResponses: parsed.decisionResponses && typeof parsed.decisionResponses === 'object' ? parsed.decisionResponses : {},
-            assumptionChallenges: parsed.assumptionChallenges && typeof parsed.assumptionChallenges === 'object' ? parsed.assumptionChallenges : {},
+            slideComments: createDict(parsed.slideComments),
+            decisionResponses: createDict(parsed.decisionResponses),
+            assumptionChallenges: createDict(parsed.assumptionChallenges),
           };
         } catch {
           return createEmptyDraft();
@@ -1086,6 +1106,7 @@
 
       function saveDraft() {
         if (!state.session || !state.selectedRoundNumber) return;
+        state.draftRevision++;
         try {
           localStorage.setItem(
             draftStorageKey(state.session.sessionId, state.selectedRoundNumber),
@@ -1376,6 +1397,11 @@
         return parts.join('');
       }
 
+      function truncateLabel(text, maxLen) {
+        const str = String(text || '');
+        return str.length > maxLen ? `${str.slice(0, maxLen - 1)}…` : str;
+      }
+
       function renderSequenceSvg(visual) {
         const participants = visual.participants || [];
         const steps = visual.steps || [];
@@ -1383,9 +1409,14 @@
 
         const colW = 170;
         const headerH = 38;
-        const stepH = 52;
+        const stepH = 56;
         const pad = 28;
-        const width = pad * 2 + participants.length * colW;
+        const lastParticipantId = participants[participants.length - 1]?.id;
+        const hasRightmostSelfStep = steps.some(
+          (step) => step.from === lastParticipantId && step.to === lastParticipantId,
+        );
+        const extraRightPad = hasRightmostSelfStep ? 130 : 0;
+        const width = pad * 2 + participants.length * colW + extraRightPad;
         const height = pad * 2 + headerH + steps.length * stepH + 24;
         const xOf = new Map();
         participants.forEach((p, idx) => {
@@ -1403,7 +1434,7 @@
           parts.push(
             `<line x1="${cx}" y1="${pad + headerH}" x2="${cx}" y2="${height - pad}" stroke="#cbd5e1" stroke-dasharray="4 4" stroke-width="1.4"/>`,
             `<rect x="${cx - 68}" y="${pad}" width="136" height="${headerH}" rx="7" fill="#eaf0ff" stroke="#2558d9" stroke-width="1.5"/>`,
-            `<text x="${cx}" y="${pad + 23}" text-anchor="middle" font-size="12" font-weight="700" fill="#17388f" font-family="sans-serif">${escapeHtml(p.label.slice(0, 20))}</text>`,
+            `<text x="${cx}" y="${pad + 23}" text-anchor="middle" font-size="12" font-weight="700" fill="#17388f" font-family="sans-serif">${escapeHtml(truncateLabel(p.label, 20))}</text>`,
           );
         }
 
@@ -1417,17 +1448,22 @@
           if (x1 === x2) {
             parts.push(
               `<path d="M ${x1} ${y - 8} C ${x1 + 48} ${y - 8}, ${x1 + 48} ${y + 14}, ${x1 + 4} ${y + 14}" fill="none" stroke="#2558d9" stroke-width="1.6"${dash} marker-end="url(#${markerId})"/>`,
-              `<text x="${x1 + 40}" y="${y + 4}" font-size="11" fill="#1f2937" font-family="sans-serif">${escapeHtml(step.label.slice(0, 34))}</text>`,
+              `<text x="${x1 + 42}" y="${y + 2}" font-size="11" font-weight="600" fill="var(--text)" font-family="sans-serif">${escapeHtml(truncateLabel(step.label, 34))}</text>`,
             );
+            if (step.note) {
+              parts.push(
+                `<text x="${x1 + 42}" y="${y + 16}" font-size="10" fill="var(--text-muted)" font-family="sans-serif">${escapeHtml(truncateLabel(step.note, 38))}</text>`,
+              );
+            }
           } else {
             const dir = x2 > x1 ? 1 : -1;
             parts.push(
               `<line x1="${x1}" y1="${y}" x2="${x2 - dir * 4}" y2="${y}" stroke="#2558d9" stroke-width="1.6"${dash} marker-end="url(#${markerId})"/>`,
-              `<text x="${(x1 + x2) / 2}" y="${y - 7}" text-anchor="middle" font-size="11.5" font-weight="600" fill="#1f2937" font-family="sans-serif">${escapeHtml(step.label.slice(0, 44))}</text>`,
+              `<text x="${(x1 + x2) / 2}" y="${y - 7}" text-anchor="middle" font-size="11.5" font-weight="600" fill="var(--text)" font-family="sans-serif">${escapeHtml(truncateLabel(step.label, 44))}</text>`,
             );
             if (step.note) {
               parts.push(
-                `<text x="${(x1 + x2) / 2}" y="${y + 14}" text-anchor="middle" font-size="10" fill="#6b7280" font-family="sans-serif">${escapeHtml(step.note.slice(0, 46))}</text>`,
+                `<text x="${(x1 + x2) / 2}" y="${y + 14}" text-anchor="middle" font-size="10" fill="var(--text-muted)" font-family="sans-serif">${escapeHtml(truncateLabel(step.note, 46))}</text>`,
               );
             }
           }
@@ -1484,7 +1520,10 @@
           bodyHtml = `<iframe class="sandbox-frame" sandbox="" height="320" srcdoc="${srcdoc}" title="${escapeHtml(headerTitle)}"></iframe>`;
         } else if (visual.kind === 'html') {
           flush = true;
-          const heightPx = visual.heightPx || 340;
+          const rawHeight = Number(visual.heightPx);
+          const heightPx = Number.isFinite(rawHeight)
+            ? Math.min(1400, Math.max(120, Math.round(rawHeight)))
+            : 340;
           const srcdoc = escapeHtml(buildSandboxedDoc(visual.html, false));
           bodyHtml = `<iframe class="sandbox-frame" sandbox="" height="${heightPx}" srcdoc="${srcdoc}" title="${escapeHtml(headerTitle)}"></iframe>`;
         }
@@ -1524,7 +1563,8 @@
           .map((round) => {
             const active = round.roundNumber === state.selectedRoundNumber;
             const suffix = round.kind === 'delta' ? ' Δ' : '';
-            return `<button class="round-tab ${active ? 'active' : ''}" role="tab" aria-selected="${active}" data-round="${round.roundNumber}">Round ${round.roundNumber}${suffix}</button>`;
+            const safeRoundNum = escapeHtml(round.roundNumber);
+            return `<button type="button" class="round-tab ${active ? 'active' : ''}" role="tab" aria-selected="${active}" data-round="${safeRoundNum}">Round ${safeRoundNum}${suffix}</button>`;
           })
           .join('');
 
@@ -1649,7 +1689,9 @@
           !state.session ||
           !isLatestRound ||
           state.submitting ||
+          Boolean(state.session.closedAt) ||
           state.session.phase === 'closed' ||
+          state.session.phase === 'approved' ||
           state.session.phase === 'revising';
         els.sendFeedbackBtn.disabled = disabled;
         els.approveBtn.disabled = disabled;
@@ -1673,7 +1715,7 @@
             const isSelected = eff.selectedOptionId === opt.id;
             const isRec = decision.recommendedOptionId === opt.id;
             return `
-              <button type="button" class="option-card ${isSelected ? 'selected' : ''}" data-option-id="${escapeHtml(opt.id)}">
+              <button type="button" class="option-card ${isSelected ? 'selected' : ''}" aria-pressed="${isSelected}" data-option-id="${escapeHtml(opt.id)}">
                 <div class="option-card-header">
                   <span>${escapeHtml(opt.label)}</span>
                   ${isRec ? '<span class="rec-badge">Recommended</span>' : ''}
@@ -1696,9 +1738,9 @@
             <div class="conviction-panel">
               <div style="font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:0.05em;color:var(--text-soft);">Conviction Level</div>
               <div class="conviction-row">
-                <button type="button" class="conviction-btn locked ${eff.conviction === 'locked' ? 'active' : ''}" data-conviction="locked">Locked Invariant</button>
-                <button type="button" class="conviction-btn leaning ${eff.conviction === 'leaning' ? 'active' : ''}" data-conviction="leaning">Leaning Default</button>
-                <button type="button" class="conviction-btn open ${eff.conviction === 'open' ? 'active' : ''}" data-conviction="open">Open / Needs Spike</button>
+                <button type="button" class="conviction-btn locked ${eff.conviction === 'locked' ? 'active' : ''}" aria-pressed="${eff.conviction === 'locked'}" data-conviction="locked">Locked Invariant</button>
+                <button type="button" class="conviction-btn leaning ${eff.conviction === 'leaning' ? 'active' : ''}" aria-pressed="${eff.conviction === 'leaning'}" data-conviction="leaning">Leaning Default</button>
+                <button type="button" class="conviction-btn open ${eff.conviction === 'open' ? 'active' : ''}" aria-pressed="${eff.conviction === 'open'}" data-conviction="open">Open / Needs Spike</button>
               </div>
               ${isTension ? `<div class="tension-alert"><strong>One-Way Door Tension:</strong> This choice is expensive to reverse, yet your conviction is currently <code>${escapeHtml(eff.conviction)}</code>. Consider locking it or asking for a timeboxed spike before implementation.</div>` : ''}
               <input type="text" class="text-input" data-decision-custom placeholder="Optional custom direction (instead of or refining an option)…" value="${escapeHtml(eff.customDirection || '')}" />
@@ -1718,26 +1760,38 @@
             ${items
               .map((assumption) => {
                 const draftChallenge = state.draft.assumptionChallenges[assumption.id];
-                const isChallenged = Boolean(draftChallenge) || assumption.status === 'challenged';
+                const isPromoted = assumption.status === 'promoted';
+                const isPersistedChallenge = assumption.status === 'challenged';
+                const isChallenged = !isPromoted && (Boolean(draftChallenge) || isPersistedChallenge);
                 const noteValue = draftChallenge ? draftChallenge.note : assumption.challengeNote || '';
-                const statusLabel =
-                  assumption.status === 'promoted'
-                    ? `Promoted to decision (${assumption.promotedDecisionId})`
-                    : isChallenged
-                      ? 'Challenged'
+                const statusLabel = isPromoted
+                  ? `Promoted to decision (${assumption.promotedDecisionId})`
+                  : isPersistedChallenge
+                    ? 'Challenged (submitted)'
+                    : draftChallenge
+                      ? 'Challenged (draft)'
                       : 'Defaulted (accepted unless challenged)';
+                const actionBtn = isPromoted
+                  ? ''
+                  : isPersistedChallenge
+                    ? `<button type="button" class="btn ${draftChallenge ? 'warn' : ''}" data-toggle-challenge="${escapeHtml(assumption.id)}">${draftChallenge ? 'Discard Edit' : 'Add Follow-up'}</button>`
+                    : `<button type="button" class="btn ${draftChallenge ? 'warn' : ''}" data-toggle-challenge="${escapeHtml(assumption.id)}">${draftChallenge ? 'Keep Default' : 'Challenge'}</button>`;
+                const showTextarea = Boolean(draftChallenge);
+                const persistedNoteHtml =
+                  isPersistedChallenge && !draftChallenge && assumption.challengeNote
+                    ? `<div class="assumption-rationale" style="color:var(--oneway);"><strong>Submitted challenge:</strong> ${escapeHtml(assumption.challengeNote)}</div>`
+                    : '';
                 return `
                   <div class="assumption-item ${isChallenged ? 'challenged' : ''}" data-assumption-id="${escapeHtml(assumption.id)}">
                     <div class="assumption-top">
                       <div>
                         <div style="font-weight:600;">${escapeHtml(assumption.statement)}</div>
                         <div class="assumption-rationale">${escapeHtml(assumption.rationale)} · <em>${escapeHtml(statusLabel)}</em></div>
+                        ${persistedNoteHtml}
                       </div>
-                      <button type="button" class="btn ${isChallenged ? 'warn' : ''}" data-toggle-challenge="${escapeHtml(assumption.id)}">
-                        ${isChallenged ? 'Keep Default' : 'Challenge'}
-                      </button>
+                      ${actionBtn}
                     </div>
-                    ${isChallenged ? `<textarea rows="2" data-challenge-note="${escapeHtml(assumption.id)}" placeholder="Explain why this assumption doesn't hold or should become a full decision…">${escapeHtml(noteValue)}</textarea>` : ''}
+                    ${showTextarea ? `<textarea rows="2" data-challenge-note="${escapeHtml(assumption.id)}" placeholder="Explain why this assumption doesn't hold or should become a full decision…">${escapeHtml(noteValue)}</textarea>` : ''}
                   </div>
                 `;
               })
@@ -1776,11 +1830,15 @@
         }
 
         const doorBadge =
-          slide.kind === 'decision' && session.decisions[slide.decisionId]
+          slide.kind === 'decision' && Object.hasOwn(session.decisions, slide.decisionId)
             ? (() => {
                 const d = session.decisions[slide.decisionId];
-                const label = d.doorType === 'one-way' ? 'One-Way Door · Expensive to Reverse' : 'Two-Way Door · Reversible';
-                return `<span class="door-tag ${d.doorType}">${label}</span>`;
+                const safeDoorType = d.doorType === 'one-way' ? 'one-way' : 'two-way';
+                const label =
+                  safeDoorType === 'one-way'
+                    ? 'One-Way Door · Expensive to Reverse'
+                    : 'Two-Way Door · Reversible';
+                return `<span class="door-tag ${safeDoorType}">${label}</span>`;
               })()
             : '';
 
@@ -1852,14 +1910,27 @@
       function updateDecisionDraft(decision, patch) {
         const current = getEffectiveDecisionState(decision) || {
           decisionId: decision.id,
-          conviction: 'leaning',
+          conviction: 'open',
         };
-        state.draft.decisionResponses[decision.id] = {
+        const next = {
           ...current,
           ...patch,
           decisionId: decision.id,
         };
+        if (next.conviction !== 'open' && !next.selectedOptionId && !next.customDirection?.trim()) {
+          next.conviction = 'open';
+        }
+        state.draft.decisionResponses[decision.id] = next;
         saveDraft();
+        return next;
+      }
+
+      function renderStageAndRestoreFocus(selector) {
+        renderStage();
+        if (selector) {
+          const target = els.stage.querySelector(selector);
+          if (target) target.focus();
+        }
       }
 
       function bindSlideInteractions(slide) {
@@ -1897,7 +1968,7 @@
                 selectedOptionId: optionId,
                 conviction: nextConviction,
               });
-              renderStage();
+              renderStageAndRestoreFocus(`[data-option-id="${CSS.escape(optionId)}"]`);
             });
           });
           els.stage.querySelectorAll('[data-conviction]').forEach((btn) => {
@@ -1905,11 +1976,11 @@
               const conviction = btn.getAttribute('data-conviction');
               const current = getEffectiveDecisionState(decision);
               const patch = { conviction };
-              if (conviction !== 'open' && !current?.selectedOptionId && !current?.customDirection) {
+              if (conviction !== 'open' && !current?.selectedOptionId && !current?.customDirection?.trim()) {
                 patch.selectedOptionId = decision.recommendedOptionId;
               }
               updateDecisionDraft(decision, patch);
-              renderStage();
+              renderStageAndRestoreFocus(`[data-conviction="${CSS.escape(conviction)}"]`);
             });
           });
           const customInput = els.stage.querySelector('[data-decision-custom]');
@@ -1917,9 +1988,21 @@
             customInput.addEventListener('input', () => {
               const value = customInput.value;
               const current = getEffectiveDecisionState(decision);
-              updateDecisionDraft(decision, {
+              const nextConviction = value.trim()
+                ? current
+                  ? current.conviction
+                  : 'leaning'
+                : current?.selectedOptionId
+                  ? current.conviction
+                  : 'open';
+              const updated = updateDecisionDraft(decision, {
                 customDirection: value || undefined,
-                conviction: current ? current.conviction : value.trim() ? 'leaning' : 'open',
+                conviction: nextConviction,
+              });
+              els.stage.querySelectorAll('[data-conviction]').forEach((btn) => {
+                const isActive = btn.getAttribute('data-conviction') === updated.conviction;
+                btn.classList.toggle('active', isActive);
+                btn.setAttribute('aria-pressed', String(isActive));
               });
             });
           }
@@ -1938,7 +2021,11 @@
               if (state.draft.assumptionChallenges[id]) {
                 delete state.draft.assumptionChallenges[id];
               } else {
-                state.draft.assumptionChallenges[id] = { assumptionId: id, note: '' };
+                const existing = state.session.assumptions[id];
+                state.draft.assumptionChallenges[id] = {
+                  assumptionId: id,
+                  note: existing?.challengeNote || '',
+                };
               }
               saveDraft();
               renderStage();
@@ -1962,7 +2049,9 @@
         state.selectedRoundNumber = roundNumber;
         state.selectedSlideIndex = 0;
         state.draft = loadDraftForRound(state.session.sessionId, roundNumber);
+        state.draftRevision++;
         els.overallNoteInput.value = state.draft.overallNote || '';
+        els.approveConfirm.classList.remove('visible');
         renderAll();
       }
 
@@ -2011,16 +2100,28 @@
             requestDeepDive: Boolean(c.requestDeepDive) || undefined,
           }));
 
-        const decisionResponses = Object.values(state.draft.decisionResponses).map((resp) => ({
-          decisionId: resp.decisionId,
-          selectedOptionId: resp.selectedOptionId || undefined,
-          customDirection: resp.customDirection ? resp.customDirection.trim() || undefined : undefined,
-          conviction: resp.conviction,
-          note: resp.note ? resp.note.trim() || undefined : undefined,
-        }));
+        const decisionResponses = Object.values(state.draft.decisionResponses).map((resp) => {
+          const customDirection = resp.customDirection ? resp.customDirection.trim() || undefined : undefined;
+          const selectedOptionId = resp.selectedOptionId || undefined;
+          const conviction =
+            resp.conviction !== 'open' && !selectedOptionId && !customDirection
+              ? 'open'
+              : resp.conviction;
+          return {
+            decisionId: resp.decisionId,
+            selectedOptionId,
+            customDirection,
+            conviction,
+            note: resp.note ? resp.note.trim() || undefined : undefined,
+          };
+        });
+
+        const submittedSessionId = state.session.sessionId;
+        const submittedRoundNumber = round.roundNumber;
+        const submittedRevision = state.draftRevision;
 
         const payload = {
-          roundNumber: round.roundNumber,
+          roundNumber: submittedRoundNumber,
           intent,
           overallNote: state.draft.overallNote.trim() || undefined,
           slideComments,
@@ -2045,9 +2146,15 @@
           if (!response.ok) {
             throw new Error(data.error || 'Failed to submit feedback');
           }
-          clearDraftForRound(state.session.sessionId, round.roundNumber);
-          state.draft = createEmptyDraft();
-          els.overallNoteInput.value = '';
+          if (
+            state.selectedRoundNumber === submittedRoundNumber &&
+            state.draftRevision === submittedRevision
+          ) {
+            clearDraftForRound(submittedSessionId, submittedRoundNumber);
+            state.draft = createEmptyDraft();
+            state.draftRevision++;
+            els.overallNoteInput.value = '';
+          }
           showToast(
             intent === 'approve'
               ? 'Approved! Agent notified to export the Living Decision Ledger.'
@@ -2101,6 +2208,7 @@
         if (tensions.length > 0) {
           els.approveConfirmText.textContent = `${tensions.map((d) => `"${d.title}"`).join(', ')} ${tensions.length === 1 ? 'is a one-way door that is' : 'are one-way doors that are'} still tentative or open. They will be flagged in the exported Living Decision Ledger.`;
           els.approveConfirm.classList.add('visible');
+          els.cancelApproveBtn.focus();
           return;
         }
         submitFeedback('approve');
@@ -2116,6 +2224,19 @@
         const tag = event.target?.tagName;
         const isTyping = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
 
+        if (event.key === 'Escape') {
+          if (els.approveConfirm.classList.contains('visible')) {
+            els.approveConfirm.classList.remove('visible');
+            els.approveBtn.focus();
+            return;
+          }
+          if (els.overallDrawer.classList.contains('visible')) {
+            els.overallDrawer.classList.remove('visible');
+            els.overallNoteBtn.focus();
+            return;
+          }
+        }
+
         if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
           if (!els.sendFeedbackBtn.disabled) {
             event.preventDefault();
@@ -2123,7 +2244,7 @@
           }
           return;
         }
-        if (isTyping) return;
+        if (isTyping || event.metaKey || event.ctrlKey || event.altKey) return;
 
         const round = getCurrentRound();
         if (!round) return;
@@ -2154,8 +2275,14 @@
       });
 
       function applyIncomingPayload(payload) {
-        const prevRoundCount = state.session ? state.session.rounds.length : 0;
         const nextSession = payload.session;
+        const signature = `${nextSession.updatedAt}|${nextSession.phase}|${nextSession.closedAt || ''}|${nextSession.rounds.length}|${nextSession.submissions.length}`;
+        if (state.session && signature === state.lastSessionSignature) {
+          return;
+        }
+        state.lastSessionSignature = signature;
+
+        const prevRoundCount = state.session ? state.session.rounds.length : 0;
         state.session = nextSession;
         state.highStakesTensionIds = payload.highStakesTensionIds || [];
 
@@ -2163,12 +2290,15 @@
         if (!state.selectedRoundNumber && latestRound) {
           state.selectedRoundNumber = latestRound.roundNumber;
           state.draft = loadDraftForRound(nextSession.sessionId, latestRound.roundNumber);
+          state.draftRevision++;
           els.overallNoteInput.value = state.draft.overallNote || '';
         } else if (latestRound && nextSession.rounds.length > prevRoundCount && prevRoundCount > 0) {
           state.selectedRoundNumber = latestRound.roundNumber;
           state.selectedSlideIndex = 0;
           state.draft = loadDraftForRound(nextSession.sessionId, latestRound.roundNumber);
+          state.draftRevision++;
           els.overallNoteInput.value = state.draft.overallNote || '';
+          els.approveConfirm.classList.remove('visible');
           showToast(`Round ${latestRound.roundNumber} arrived!`);
         }
 

@@ -41,6 +41,7 @@ export interface StartServerOptions {
   readonly homeDir?: string;
   readonly idleTimeoutMs?: number;
   readonly onIdleShutdown?: () => void;
+  readonly onShutdown?: () => void;
 }
 
 function tokensEqual(expected: string, actual: string): boolean {
@@ -126,11 +127,24 @@ function buildClientPayload(session: SessionState): {
   };
 }
 
+async function readStateSignature(statePath: string): Promise<string | undefined> {
+  try {
+    const stat = await fs.stat(statePath);
+    return `${stat.ino}:${stat.mtimeMs}:${stat.size}`;
+  } catch {
+    return undefined;
+  }
+}
+
+function sessionPayloadKey(session: SessionState): string {
+  return `${session.updatedAt}|${session.phase}|${session.closedAt ?? ''}|${session.rounds.length}|${session.submissions.length}`;
+}
+
 export async function startSessionServer(
   options: StartServerOptions,
 ): Promise<RunningSessionServer> {
   // Confirm the session exists before binding a socket.
-  await loadSession(options.sessionId, options.homeDir);
+  const initialSession = await loadSession(options.sessionId, options.homeDir);
 
   const token = options.token ?? crypto.randomBytes(16).toString('hex');
   const idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
@@ -139,117 +153,156 @@ export async function startSessionServer(
 
   let actualPort = options.port ?? 0;
   let lastActivityAt = Date.now();
-  let lastStateSignature = '';
+  let lastStateSignature = (await readStateSignature(sessionPaths.statePath)) ?? '';
+  let lastBroadcastKey = sessionPayloadKey(initialSession);
+  let pollInFlight = false;
   let closed = false;
 
-  const broadcastState = async (preloaded?: SessionState): Promise<void> => {
+  const broadcastState = async (preloaded?: SessionState): Promise<boolean> => {
     if (sseClients.size === 0 || closed) {
-      return;
+      return true;
     }
     try {
       const session = preloaded ?? (await loadSession(options.sessionId, options.homeDir));
+      const key = sessionPayloadKey(session);
+      if (key === lastBroadcastKey) {
+        return true;
+      }
+      lastBroadcastKey = key;
       const payload = `event: state\ndata: ${JSON.stringify(buildClientPayload(session))}\n\n`;
       for (const client of sseClients) {
-        if (!client.writableEnded) {
+        if (!client.writableEnded && !client.destroyed) {
           client.write(payload);
         }
       }
+      return true;
     } catch {
       // Ignore transient reads during atomic rename.
+      return false;
     }
   };
 
+  let close = async (): Promise<void> => {};
+
+  const dispatchRequest = async (
+    req: IncomingMessage,
+    res: ServerResponse,
+    method: string,
+    pathname: string,
+  ): Promise<void> => {
+    if (method === 'GET' && pathname === '/') {
+      const html = await fs.readFile(DECK_HTML_PATH, 'utf8');
+      res.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Content-Security-Policy': DECK_CSP,
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+        'Referrer-Policy': 'no-referrer',
+      });
+      res.end(html);
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/api/health') {
+      const session = await loadSession(options.sessionId, options.homeDir);
+      sendJson(res, 200, {
+        ok: true,
+        sessionId: session.sessionId,
+        phase: session.phase,
+        rounds: session.rounds.length,
+      });
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/api/session') {
+      const session = await loadSession(options.sessionId, options.homeDir);
+      sendJson(res, 200, buildClientPayload(session));
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/api/events') {
+      const session = await loadSession(options.sessionId, options.homeDir);
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-transform',
+        Connection: 'keep-alive',
+        'X-Content-Type-Options': 'nosniff',
+        'Referrer-Policy': 'no-referrer',
+      });
+      sseClients.add(res);
+      req.on('close', () => {
+        sseClients.delete(res);
+        lastActivityAt = Date.now();
+      });
+      res.write(`event: state\ndata: ${JSON.stringify(buildClientPayload(session))}\n\n`);
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/feedback') {
+      if (!isAllowedOrigin(req.headers.origin, actualPort)) {
+        sendJson(res, 403, { error: 'Forbidden cross-origin POST request' });
+        return;
+      }
+      const body = await readJsonBody(req);
+      const { session, submission } = await recordFeedback(
+        options.sessionId,
+        body,
+        options.homeDir,
+      );
+      await broadcastState(session);
+      sendJson(res, 200, {
+        ok: true,
+        submissionId: submission.submissionId,
+        phase: session.phase,
+      });
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/shutdown') {
+      if (!isAllowedOrigin(req.headers.origin, actualPort)) {
+        sendJson(res, 403, { error: 'Forbidden cross-origin POST request' });
+        return;
+      }
+      sendJson(res, 200, { ok: true, sessionId: options.sessionId });
+      setImmediate(() => {
+        void close().then(() => {
+          options.onShutdown?.();
+        });
+      });
+      return;
+    }
+
+    sendJson(res, 404, { error: 'Not found' });
+  };
+
   const server = http.createServer(async (req, res) => {
-    lastActivityAt = Date.now();
-
-    if (!isAllowedHost(req.headers.host, actualPort)) {
-      sendJson(res, 403, { error: 'Forbidden Host header' });
-      return;
-    }
-
-    const requestUrl = new URL(req.url ?? '/', `http://127.0.0.1:${actualPort}`);
-    const providedToken = extractRequestToken(req, requestUrl);
-    if (!providedToken || !tokensEqual(token, providedToken)) {
-      sendJson(res, 401, { error: 'Unauthorized: missing or invalid session token' });
-      return;
-    }
-
-    const method = req.method ?? 'GET';
-    const pathname = requestUrl.pathname;
-
     try {
-      if (method === 'GET' && pathname === '/') {
-        const html = await fs.readFile(DECK_HTML_PATH, 'utf8');
-        res.writeHead(200, {
-          'Content-Type': 'text/html; charset=utf-8',
-          'Content-Security-Policy': DECK_CSP,
-          'Cache-Control': 'no-store',
-          'X-Content-Type-Options': 'nosniff',
-          'Referrer-Policy': 'no-referrer',
-        });
-        res.end(html);
+      if (!isAllowedHost(req.headers.host, actualPort)) {
+        sendJson(res, 403, { error: 'Forbidden Host header' });
         return;
       }
 
-      if (method === 'GET' && pathname === '/api/health') {
-        const session = await loadSession(options.sessionId, options.homeDir);
-        sendJson(res, 200, {
-          ok: true,
-          sessionId: session.sessionId,
-          phase: session.phase,
-          rounds: session.rounds.length,
-        });
+      let requestUrl: URL;
+      try {
+        requestUrl = new URL(req.url ?? '/', `http://127.0.0.1:${actualPort}`);
+      } catch {
+        sendJson(res, 400, { error: 'Malformed request URL' });
         return;
       }
 
-      if (method === 'GET' && pathname === '/api/session') {
-        const session = await loadSession(options.sessionId, options.homeDir);
-        sendJson(res, 200, buildClientPayload(session));
+      const providedToken = extractRequestToken(req, requestUrl);
+      if (!providedToken || !tokensEqual(token, providedToken)) {
+        sendJson(res, 401, { error: 'Unauthorized: missing or invalid session token' });
         return;
       }
 
-      if (method === 'GET' && pathname === '/api/events') {
-        res.writeHead(200, {
-          'Content-Type': 'text/event-stream; charset=utf-8',
-          'Cache-Control': 'no-cache, no-transform',
-          Connection: 'keep-alive',
-          'X-Content-Type-Options': 'nosniff',
-          'Referrer-Policy': 'no-referrer',
-        });
-        sseClients.add(res);
-        req.on('close', () => {
-          sseClients.delete(res);
-          lastActivityAt = Date.now();
-        });
-
-        const session = await loadSession(options.sessionId, options.homeDir);
-        res.write(`event: state\ndata: ${JSON.stringify(buildClientPayload(session))}\n\n`);
-        return;
-      }
-
-      if (method === 'POST' && pathname === '/api/feedback') {
-        if (!isAllowedOrigin(req.headers.origin, actualPort)) {
-          sendJson(res, 403, { error: 'Forbidden cross-origin POST request' });
-          return;
-        }
-        const body = await readJsonBody(req);
-        const { session, submission } = await recordFeedback(
-          options.sessionId,
-          body,
-          options.homeDir,
-        );
-        lastStateSignature = `${session.updatedAt}:${session.submissions.length}:${session.rounds.length}`;
-        await broadcastState(session);
-        sendJson(res, 200, {
-          ok: true,
-          submissionId: submission.submissionId,
-          phase: session.phase,
-        });
-        return;
-      }
-
-      sendJson(res, 404, { error: 'Not found' });
+      lastActivityAt = Date.now();
+      await dispatchRequest(req, res, req.method ?? 'GET', requestUrl.pathname);
     } catch (error) {
+      if (res.headersSent) {
+        res.end();
+        return;
+      }
       if (error instanceof ValidationError) {
         sendJson(res, 400, { error: error.message, issues: error.issues });
         return;
@@ -283,39 +336,49 @@ export async function startSessionServer(
     startedAt: new Date().toISOString(),
   };
 
-  await writeServerMetadata(metadata, options.homeDir);
+  try {
+    await writeServerMetadata(metadata, options.homeDir);
+  } catch (error) {
+    server.close();
+    throw error;
+  }
 
-  const pollTimer = setInterval(async () => {
-    if (closed) {
+  const pollTimer = setInterval(() => {
+    if (closed || pollInFlight) {
       return;
     }
-
-    if (sseClients.size > 0) {
+    pollInFlight = true;
+    void (async () => {
       try {
-        const stat = await fs.stat(sessionPaths.statePath);
-        const signature = `${stat.mtimeMs}:${stat.size}`;
-        if (signature !== lastStateSignature) {
-          lastStateSignature = signature;
-          await broadcastState();
+        if (sseClients.size > 0) {
+          const signature = await readStateSignature(sessionPaths.statePath);
+          if (signature && signature !== lastStateSignature) {
+            const ok = await broadcastState();
+            if (ok) {
+              lastStateSignature = signature;
+            }
+          }
+        } else if (idleTimeoutMs > 0 && Date.now() - lastActivityAt >= idleTimeoutMs) {
+          await close();
+          options.onIdleShutdown?.();
         }
       } catch {
-        // Ignore transient stat error.
+        // Ignore transient polling errors.
+      } finally {
+        pollInFlight = false;
       }
-    } else if (idleTimeoutMs > 0 && Date.now() - lastActivityAt >= idleTimeoutMs) {
-      await close();
-      options.onIdleShutdown?.();
-    }
+    })();
   }, STATE_POLL_INTERVAL_MS);
 
   const heartbeatTimer = setInterval(() => {
     for (const client of sseClients) {
-      if (!client.writableEnded) {
+      if (!client.writableEnded && !client.destroyed) {
         client.write(': ping\n\n');
       }
     }
   }, 15_000);
 
-  const close = async (): Promise<void> => {
+  close = async (): Promise<void> => {
     if (closed) {
       return;
     }
@@ -328,8 +391,9 @@ export async function startSessionServer(
     sseClients.clear();
     await new Promise<void>((resolve) => {
       server.close(() => resolve());
+      server.closeAllConnections?.();
     });
-    await clearServerMetadata(options.sessionId, options.homeDir);
+    await clearServerMetadata(options.sessionId, options.homeDir, process.pid);
   };
 
   return { metadata, close };

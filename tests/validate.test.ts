@@ -1,12 +1,34 @@
 import { describe, expect, test } from 'bun:test';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { SCHEMA_VERSION, type SessionState } from '../src/types.ts';
 import {
+  parseServerMetadata,
   ValidationError,
   validateFeedbackInput,
   validateRoundDraft,
   validateSessionId,
+  validateSessionState,
 } from '../src/validate.ts';
 import { makeRoundOneDraft } from './fixtures.ts';
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+describe('SKILL.md frontmatter validity', () => {
+  test('root SKILL.md and local skill files have valid YAML frontmatter', async () => {
+    for (const relPath of ['SKILL.md', '.agents/skills/code-quality/SKILL.md']) {
+      const content = await fs.readFile(path.join(REPO_ROOT, relPath), 'utf8');
+      const match = content.match(/^---\n([\s\S]*?)\n---\n/);
+      expect(match?.[1]).toBeDefined();
+      const parsed = Bun.YAML.parse(match?.[1] ?? '') as Record<string, unknown>;
+      expect(typeof parsed.name).toBe('string');
+      expect((parsed.name as string).trim().length).toBeGreaterThan(0);
+      expect(typeof parsed.description).toBe('string');
+      expect((parsed.description as string).trim().length).toBeGreaterThan(0);
+    }
+  });
+});
 
 describe('validateSessionId', () => {
   test('accepts safe lowercase slugs', () => {
@@ -211,5 +233,87 @@ describe('validateFeedbackInput', () => {
     );
     expect(result.slideComments[0]?.requestDeepDive).toBe(true);
     expect(result.decisionResponses[0]?.conviction).toBe('open');
+  });
+
+  test('rejects inherited Object.prototype keys as decision or assumption IDs', () => {
+    expect(() =>
+      validateFeedbackInput(
+        {
+          roundNumber: 1,
+          intent: 'iterate',
+          slideComments: [],
+          decisionResponses: [{ decisionId: 'constructor', conviction: 'open' }],
+          assumptionChallenges: [],
+        },
+        sampleSession,
+      ),
+    ).toThrow(ValidationError);
+
+    expect(() =>
+      validateFeedbackInput(
+        {
+          roundNumber: 1,
+          intent: 'iterate',
+          slideComments: [],
+          decisionResponses: [],
+          assumptionChallenges: [{ assumptionId: 'toString', note: 'invalid' }],
+        },
+        sampleSession,
+      ),
+    ).toThrow(ValidationError);
+  });
+
+  test('rejects feedback targeting an older round after a delta round exists', () => {
+    const twoRoundSession: SessionState = {
+      ...sampleSession,
+      rounds: [
+        ...sampleSession.rounds,
+        {
+          roundNumber: 2,
+          kind: 'delta',
+          title: 'Round 2',
+          publishedAt: '2026-12-04T01:00:00.000Z',
+          slides: [
+            {
+              id: 'delta-summary',
+              kind: 'mental-model',
+              title: 'Updated',
+              summary: 'Updated',
+              proposedFlow: ['Step 1'],
+            },
+          ],
+        },
+      ],
+    };
+
+    expect(() =>
+      validateFeedbackInput(
+        {
+          roundNumber: 1,
+          intent: 'approve',
+          slideComments: [],
+          decisionResponses: [],
+          assumptionChallenges: [],
+        },
+        twoRoundSession,
+      ),
+    ).toThrow(ValidationError);
+  });
+
+  test('validates persisted session phase and server metadata boundaries', () => {
+    expect(() => validateSessionState({ ...sampleSession, phase: 'bogus' })).toThrow(
+      ValidationError,
+    );
+    expect(parseServerMetadata({ sessionId: 'bad id', pid: 123 })).toBeUndefined();
+    expect(
+      parseServerMetadata({
+        sessionId: '20261204-test-abcd',
+        pid: 1234,
+        port: 4321,
+        token: 'abc',
+        url: 'http://127.0.0.1:4321/?token=abc',
+        startedAt: '2026-12-04T00:00:00.000Z',
+      })?.port,
+    ).toBe(4321);
   });
 });

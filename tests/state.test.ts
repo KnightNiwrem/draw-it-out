@@ -170,8 +170,212 @@ describe('session state lifecycle', () => {
     await closeSession(created.sessionId, 'Cancelled', tempHome);
     const loaded = await loadSession(created.sessionId, tempHome);
     expect(loaded.phase).toBe('closed');
+    expect(loaded.closedAt).toBeDefined();
     await expect(addRound(created.sessionId, makeRoundTwoDeltaDraft(), tempHome)).rejects.toThrow(
       ValidationError,
     );
+  });
+
+  test('serializes concurrent feedback submissions and acknowledgement pops without data loss', async () => {
+    const created = await createSession({
+      title: 'Concurrency check',
+      workspacePath: '/tmp/repo',
+      homeDir: tempHome,
+    });
+    await addRound(created.sessionId, makeRoundOneDraft(), tempHome);
+
+    await Promise.all([
+      recordFeedback(
+        created.sessionId,
+        {
+          roundNumber: 1,
+          intent: 'iterate',
+          overallNote: 'First',
+          slideComments: [],
+          decisionResponses: [],
+          assumptionChallenges: [],
+        },
+        tempHome,
+      ),
+      recordFeedback(
+        created.sessionId,
+        {
+          roundNumber: 1,
+          intent: 'iterate',
+          overallNote: 'Second',
+          slideComments: [],
+          decisionResponses: [],
+          assumptionChallenges: [],
+        },
+        tempHome,
+      ),
+    ]);
+
+    const afterWrites = await loadSession(created.sessionId, tempHome);
+    expect(afterWrites.submissions).toHaveLength(2);
+
+    const [popA, popB, popC] = await Promise.all([
+      popUnacknowledgedSubmission(created.sessionId, tempHome),
+      popUnacknowledgedSubmission(created.sessionId, tempHome),
+      popUnacknowledgedSubmission(created.sessionId, tempHome),
+    ]);
+    const poppedIds = [popA, popB, popC]
+      .filter((item): item is NonNullable<typeof item> => Boolean(item))
+      .map((item) => item.submissionId);
+    expect(poppedIds).toHaveLength(2);
+    expect(new Set(poppedIds).size).toBe(2);
+  });
+
+  test('blocks edits after approval/close and reconciles decision resolutions when delta changes options', async () => {
+    const created = await createSession({
+      title: 'Delta reconciliation check',
+      workspacePath: '/tmp/repo',
+      homeDir: tempHome,
+    });
+    await addRound(created.sessionId, makeRoundOneDraft(), tempHome);
+
+    await recordFeedback(
+      created.sessionId,
+      {
+        roundNumber: 1,
+        intent: 'iterate',
+        slideComments: [],
+        decisionResponses: [
+          {
+            decisionId: 'session-storage',
+            selectedOptionId: 'home-dir',
+            conviction: 'locked',
+          },
+        ],
+        assumptionChallenges: [],
+      },
+      tempHome,
+    );
+
+    // Delta changes terms of locked option 'home-dir' -> resolution is cleared pending reconfirmation
+    const { session: afterTermsChange } = await addRound(
+      created.sessionId,
+      {
+        kind: 'delta',
+        title: 'Terms updated',
+        slides: [
+          {
+            id: 'updated-storage',
+            kind: 'decision',
+            title: 'Updated Storage',
+            summary: 'Terms changed',
+            decision: {
+              id: 'session-storage',
+              title: 'Session Storage Location',
+              question: 'Where?',
+              whyAsking: 'Changed constraints',
+              doorType: 'one-way',
+              recommendedOptionId: 'home-dir',
+              recommendationRationale: 'Still best',
+              options: [
+                {
+                  id: 'home-dir',
+                  label: 'External ~/.draw-it-out/sessions',
+                  summary: 'Now encrypted at rest',
+                  tradeoffs: ['Requires passphrase'],
+                },
+                {
+                  id: 'repo-local',
+                  label: 'Repo-local',
+                  summary: 'Inside repo',
+                  tradeoffs: ['Git noise'],
+                },
+              ],
+            },
+          },
+        ],
+      },
+      tempHome,
+    );
+    expect(afterTermsChange.decisions['session-storage']?.resolution).toBeUndefined();
+
+    // Re-lock with customDirection + selectedOptionId, then remove option -> keeps customDirection as leaning
+    await recordFeedback(
+      created.sessionId,
+      {
+        roundNumber: 2,
+        intent: 'iterate',
+        slideComments: [],
+        decisionResponses: [
+          {
+            decisionId: 'session-storage',
+            selectedOptionId: 'home-dir',
+            customDirection: 'Use XDG state dir',
+            conviction: 'locked',
+          },
+        ],
+        assumptionChallenges: [],
+      },
+      tempHome,
+    );
+
+    const { session: afterRemoval } = await addRound(
+      created.sessionId,
+      {
+        kind: 'delta',
+        title: 'Option removed',
+        slides: [
+          {
+            id: 'removed-option',
+            kind: 'decision',
+            title: 'Replaced Storage Options',
+            summary: 'Replaced options',
+            decision: {
+              id: 'session-storage',
+              title: 'Session Storage Location',
+              question: 'Where?',
+              whyAsking: 'Replaced options',
+              doorType: 'one-way',
+              recommendedOptionId: 'xdg-state',
+              recommendationRationale: 'Follows XDG',
+              options: [
+                { id: 'xdg-state', label: 'XDG State', summary: 'XDG dir', tradeoffs: [] },
+                { id: 'repo-local', label: 'Repo-local', summary: 'Inside repo', tradeoffs: [] },
+              ],
+            },
+          },
+        ],
+      },
+      tempHome,
+    );
+    expect(afterRemoval.decisions['session-storage']?.resolution?.selectedOptionId).toBeUndefined();
+    expect(afterRemoval.decisions['session-storage']?.resolution?.customDirection).toBe(
+      'Use XDG state dir',
+    );
+    expect(afterRemoval.decisions['session-storage']?.resolution?.conviction).toBe('leaning');
+
+    // Approve and close -> further feedback and rounds must be rejected
+    await recordFeedback(
+      created.sessionId,
+      {
+        roundNumber: 3,
+        intent: 'approve',
+        slideComments: [],
+        decisionResponses: [
+          { decisionId: 'session-storage', selectedOptionId: 'xdg-state', conviction: 'locked' },
+        ],
+        assumptionChallenges: [],
+      },
+      tempHome,
+    );
+    await closeSession(created.sessionId, 'Done', tempHome);
+    await expect(
+      recordFeedback(
+        created.sessionId,
+        {
+          roundNumber: 3,
+          intent: 'iterate',
+          slideComments: [],
+          decisionResponses: [],
+          assumptionChallenges: [],
+        },
+        tempHome,
+      ),
+    ).rejects.toThrow(ValidationError);
   });
 });

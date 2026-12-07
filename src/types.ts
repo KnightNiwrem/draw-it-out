@@ -307,6 +307,7 @@ export interface SessionState {
   readonly assumptions: Readonly<Record<string, AssumptionRecord>>;
   readonly submissions: readonly FeedbackSubmission[];
   readonly exportedLedgerPath?: string;
+  readonly closedAt?: string;
 }
 
 export type SessionEvent =
@@ -347,4 +348,8 @@ export function hasHighStakesTension(decision: DecisionRecord): boolean {
 
 export function getHighStakesTensions(session: SessionState): readonly DecisionRecord[] {
   return Object.values(session.decisions).filter(hasHighStakesTension);
+}
+
+export function isSessionClosed(session: SessionState): boolean {
+  return session.phase === 'closed' || Boolean(session.closedAt);
 }

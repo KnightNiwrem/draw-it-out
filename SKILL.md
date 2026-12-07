@@ -1,10 +1,9 @@
 ---
-
 name: draw-it-out
 description: >
-Contractor-style visual briefing and living decision ledger loop in a local browser.
-Use before implementing non-trivial features, refactors, or architectures with real
-tradeoffs, multiple interacting touchpoints, or ambiguous requirements.
+  Contractor-style visual briefing and living decision ledger loop in a local browser.
+  Use before implementing non-trivial features, refactors, or architectures with real
+  tradeoffs, multiple interacting touchpoints, or ambiguous requirements.
 ---
 
 # draw-it-out: Contractor Briefing Loop
@@ -87,10 +86,12 @@ Every slide shares:
 - Use stable, descriptive `decision.id` slugs (e.g., `session-storage`, `token-format`) because
   Delta Rounds update the same decision record across rounds.
 
-Publish Round 1:
+Publish Round 1 (prefer `--stdin` or a session-scoped temp file so concurrent sessions never collide):
 
 ```sh
-<skill-dir>/bin/draw-it-out round add <session-id> --file /tmp/round-1.json
+<skill-dir>/bin/draw-it-out round add <session-id> --stdin <<'EOF'
+{ ... }
+EOF
 ```
 
 If validation fails, fix every reported issue and re-run `round add`.
@@ -105,7 +106,9 @@ Start (or reuse) the loopback server for the session:
 <skill-dir>/bin/draw-it-out serve <session-id> --open
 ```
 
-_(Omit `--open` in remote/headless environments where the user opens the URL manually.)_
+_(Omit `--open` in remote/headless environments where the user opens the URL manually. Because the
+server binds strictly to `127.0.0.1`, remote users should forward the printed port, e.g.
+`ssh -L <port>:127.0.0.1:<port> <host>`, or use their environment's port-forwarding preview.)_
 
 1. Give the user the printed `http://127.0.0.1:<port>/?token=...` link in a brief 2–3 line message.
    **Do not paste the slide contents into chat** — let the visual deck do its job.
@@ -146,7 +149,9 @@ For each `status: "feedback"` submission:
    `deltaSummary` and `changesFromPriorRound` on any updated `mental-model` slide:
 
 ```sh
-<skill-dir>/bin/draw-it-out round add <session-id> --file /tmp/round-2.json
+<skill-dir>/bin/draw-it-out round add <session-id> --stdin <<'EOF'
+{ ... }
+EOF
 ```
 
 The open browser tab refreshes live over SSE and jumps to the new round automatically. Immediately

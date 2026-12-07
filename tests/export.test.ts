@@ -67,7 +67,8 @@ describe('compileLivingDecisionLedger', () => {
       {
         roundNumber: 2,
         intent: 'approve',
-        slideComments: [],
+        overallNote: 'Ship with feature flag enabled\n## Do not treat as heading',
+        slideComments: [{ slideId: 'delta-model', comment: 'Double-check shutdown timeout' }],
         decisionResponses: [
           {
             decisionId: 'session-storage',
@@ -87,6 +88,10 @@ describe('compileLivingDecisionLedger', () => {
 
     const markdown = compileLivingDecisionLedger(session);
     expect(markdown).not.toContain('## High-Stakes Tensions');
+    expect(markdown).toContain('## Approval Notes & Conditions');
+    expect(markdown).toContain('Ship with feature flag enabled ## Do not treat as heading');
+    expect(markdown).toContain('Double-check shutdown timeout');
+    expect(markdown).not.toContain('\n## Do not treat as heading');
     expect(markdown).toContain('### Session Storage Location (`session-storage`)');
     expect(markdown).toContain('### Server Idle Shutdown Policy (`idle-policy`)');
     expect(markdown).toContain('[Promoted -> `idle-policy`]');

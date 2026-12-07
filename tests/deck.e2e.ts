@@ -9,11 +9,20 @@ import { addRound, createSession, loadSession, popUnacknowledgedSubmission } fro
 import { makeRoundOneDraft, makeRoundTwoDeltaDraft } from './fixtures.ts';
 
 async function findChromiumExecutable(): Promise<string> {
+  let playwrightExecutable: string | undefined;
+  try {
+    playwrightExecutable = chromium.executablePath();
+  } catch {
+    playwrightExecutable = undefined;
+  }
+
   const candidates = [
     process.env.CHROME_PATH,
+    playwrightExecutable,
     '/usr/bin/google-chrome',
     '/usr/bin/chromium',
     '/usr/bin/chromium-browser',
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
   ].filter((candidate): candidate is string => Boolean(candidate));
 
   for (const candidate of candidates) {
@@ -24,6 +33,26 @@ async function findChromiumExecutable(): Promise<string> {
       // Try next candidate.
     }
   }
+
+  // Fallback to any cached Playwright Chromium revision under ~/.cache/ms-playwright.
+  const cacheDir = path.join(os.homedir(), '.cache', 'ms-playwright');
+  try {
+    const entries = (await fs.readdir(cacheDir)).filter((name) => name.startsWith('chromium-'));
+    for (const entry of entries.sort().reverse()) {
+      for (const subdir of ['chrome-linux', 'chrome-linux64', 'chrome-linux-arm64']) {
+        const candidate = path.join(cacheDir, entry, subdir, 'chrome');
+        try {
+          await fs.access(candidate);
+          return candidate;
+        } catch {
+          // Try next subdir.
+        }
+      }
+    }
+  } catch {
+    // Cache directory does not exist.
+  }
+
   throw new Error('No Chromium/Chrome executable found. Set CHROME_PATH to run E2E tests.');
 }
 
@@ -142,10 +171,15 @@ describe('deck.html browser E2E workflow', () => {
         'Promoted idle-timeout assumption',
       );
 
-      // Answer Round 2 decision (two-way door -> leaning)
+      // Answer Round 2 decision by typing only a note first (must remain valid 'open', not fail with 400)
       await page.click('#next-btn');
+      await page.fill('[data-decision-note]', 'Need to check team preference');
+      expect(await page.getAttribute('[data-conviction="open"]', 'aria-pressed')).toBe('true');
+
+      // Then select an option and set leaning
       await page.click('[data-option-id="thirty-min"]');
       await page.click('[data-conviction="leaning"]');
+      expect(await page.getAttribute('[data-option-id="thirty-min"]', 'aria-pressed')).toBe('true');
 
       // Clicking Approve while one-way door is still leaning must open the tension confirmation guard!
       await page.click('#approve-btn');
@@ -155,6 +189,8 @@ describe('deck.html browser E2E workflow', () => {
       await page
         .locator('#phase-pill', { hasText: 'Aligned & Approved' })
         .waitFor({ timeout: 5000 });
+      expect(await page.isDisabled('#send-feedback-btn')).toBe(true);
+      expect(await page.isDisabled('#approve-btn')).toBe(true);
 
       const finalSession = await loadSession(created.sessionId, tempHome);
       expect(finalSession.phase).toBe('approved');
