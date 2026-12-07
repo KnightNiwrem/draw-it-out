@@ -25,5 +25,13 @@
     "formatter": {
       "quoteStyle": "single"
     }
-  }
+  },
+  "overrides": [
+    {
+      "includes": ["**/SKILL.md"],
+      "formatter": {
+        "enabled": false
+      }
+    }
+  ]
 }

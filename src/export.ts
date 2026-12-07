@@ -7,21 +7,33 @@ import {
   type SessionState,
 } from './types.ts';
 
+function formatInlineText(value: string): string {
+  return value.replace(/[\r\n]+/g, ' ').trim();
+}
+
+function formatCodeSpan(value: string): string {
+  const clean = formatInlineText(value);
+  const longestTicks = clean.match(/`+/g)?.reduce((max, run) => Math.max(max, run.length), 0) ?? 0;
+  const fence = '`'.repeat(longestTicks + 1);
+  const needsPadding = clean.startsWith('`') || clean.endsWith('`');
+  return needsPadding ? `${fence} ${clean} ${fence}` : `${fence}${clean}${fence}`;
+}
+
 function describeDecisionChoice(decision: DecisionRecord): string {
   const resolution = decision.resolution;
   if (!resolution) {
     const recommended = decision.options.find((opt) => opt.id === decision.recommendedOptionId);
     return recommended
-      ? `Unanswered (contractor recommended: **${recommended.label}**)`
+      ? `Unanswered (contractor recommended: **${formatInlineText(recommended.label)}**)`
       : 'Unanswered';
   }
   const parts: string[] = [];
   if (resolution.selectedOptionId) {
     const chosen = decision.options.find((opt) => opt.id === resolution.selectedOptionId);
-    parts.push(`**${chosen ? chosen.label : resolution.selectedOptionId}**`);
+    parts.push(`**${formatInlineText(chosen ? chosen.label : resolution.selectedOptionId)}**`);
   }
   if (resolution.customDirection) {
-    parts.push(`Custom direction: ${resolution.customDirection}`);
+    parts.push(`Custom direction: ${formatInlineText(resolution.customDirection)}`);
   }
   return parts.length > 0 ? parts.join(' — ') : 'Open — no option selected yet';
 }
@@ -33,24 +45,26 @@ function renderDecisionSection(decision: DecisionRecord): string {
       : 'Two-Way Door (reversible)';
   const conviction = decision.resolution?.conviction ?? 'open';
   const lines: string[] = [
-    `### ${decision.title} (\`${decision.id}\`)`,
+    `### ${formatInlineText(decision.title)} (\`${decision.id}\`)`,
     '',
     `- **Door Type:** ${doorLabel}`,
     `- **Conviction:** \`${conviction}\``,
     `- **Direction:** ${describeDecisionChoice(decision)}`,
-    `- **Question:** ${decision.question}`,
-    `- **Why this mattered:** ${decision.whyAsking}`,
+    `- **Question:** ${formatInlineText(decision.question)}`,
+    `- **Why this mattered:** ${formatInlineText(decision.whyAsking)}`,
   ];
 
   if (decision.resolution?.note) {
-    lines.push(`- **User note:** ${decision.resolution.note}`);
+    lines.push(`- **User note:** ${formatInlineText(decision.resolution.note)}`);
   }
 
   const chosenOption = decision.resolution?.selectedOptionId
     ? decision.options.find((opt) => opt.id === decision.resolution?.selectedOptionId)
     : undefined;
   if (chosenOption && chosenOption.tradeoffs.length > 0) {
-    lines.push(`- **Accepted tradeoffs:** ${chosenOption.tradeoffs.join('; ')}`);
+    lines.push(
+      `- **Accepted tradeoffs:** ${chosenOption.tradeoffs.map(formatInlineText).join('; ')}`,
+    );
   }
 
   const alternatives = decision.options.filter(
@@ -58,7 +72,7 @@ function renderDecisionSection(decision: DecisionRecord): string {
   );
   if (alternatives.length > 0) {
     lines.push(
-      `- **Alternatives considered:** ${alternatives.map((opt) => `${opt.label} (${opt.summary})`).join(' | ')}`,
+      `- **Alternatives considered:** ${alternatives.map((opt) => `${formatInlineText(opt.label)} (${formatInlineText(opt.summary)})`).join(' | ')}`,
     );
   }
 
@@ -98,8 +112,37 @@ function renderTensionsSection(tensions: readonly DecisionRecord[]): string[] {
   for (const decision of tensions) {
     const conviction = decision.resolution?.conviction ?? 'open';
     lines.push(
-      `- **${decision.title}** (\`${decision.id}\`) — currently \`${conviction}\`: ${describeDecisionChoice(decision)}`,
+      `- **${formatInlineText(decision.title)}** (\`${decision.id}\`) — currently \`${conviction}\`: ${describeDecisionChoice(decision)}`,
     );
+  }
+  lines.push('');
+  return lines;
+}
+
+function renderApprovalNotes(session: SessionState): string[] {
+  const latestRoundNumber = session.rounds[session.rounds.length - 1]?.roundNumber;
+  const approval = [...session.submissions].reverse().find((sub) => sub.intent === 'approve');
+  if (
+    !approval ||
+    (latestRoundNumber !== undefined && approval.roundNumber !== latestRoundNumber)
+  ) {
+    return [];
+  }
+  const hasOverall = Boolean(approval.overallNote);
+  const comments = approval.slideComments.filter((c) => c.comment.length > 0 || c.requestDeepDive);
+  if (!hasOverall && comments.length === 0) {
+    return [];
+  }
+  const lines: string[] = ['## Approval Notes & Conditions', ''];
+  if (approval.overallNote) {
+    lines.push(`- **Overall approval note:** ${formatInlineText(approval.overallNote)}`);
+  }
+  for (const comment of comments) {
+    const suffix = comment.requestDeepDive ? ' _(requested deeper follow-up)_' : '';
+    const body = comment.comment
+      ? `${formatInlineText(comment.comment)}${suffix}`
+      : 'Requested deeper follow-up';
+    lines.push(`- **Slide \`${comment.slideId}\`:** ${body}`);
   }
   lines.push('');
   return lines;
@@ -112,8 +155,10 @@ function renderAssumptionLine(assumption: AssumptionRecord): string {
       : assumption.status === 'promoted'
         ? `Promoted -> \`${assumption.promotedDecisionId ?? 'decision'}\``
         : 'Challenged';
-  const extra = assumption.challengeNote ? ` — *Challenge:* ${assumption.challengeNote}` : '';
-  return `- **[${badge}]** \`${assumption.id}\`: ${assumption.statement} *(Rationale: ${assumption.rationale})*${extra}`;
+  const extra = assumption.challengeNote
+    ? ` — *Challenge:* ${formatInlineText(assumption.challengeNote)}`
+    : '';
+  return `- **[${badge}]** \`${assumption.id}\`: ${formatInlineText(assumption.statement)} *(Rationale: ${formatInlineText(assumption.rationale)})*${extra}`;
 }
 
 function findLatestSlideByKind<T extends ContextSlide | MentalModelSlide>(
@@ -161,9 +206,11 @@ function renderSupportingContext(session: SessionState): string[] {
     for (const finding of latestContext.findings) {
       const refs =
         finding.fileRefs && finding.fileRefs.length > 0
-          ? ` (${finding.fileRefs.map((ref) => `\`${ref}\``).join(', ')})`
+          ? ` (${finding.fileRefs.map((ref) => formatCodeSpan(ref)).join(', ')})`
           : '';
-      lines.push(`- **${finding.label}:** ${finding.detail}${refs}`);
+      lines.push(
+        `- **${formatInlineText(finding.label)}:** ${formatInlineText(finding.detail)}${refs}`,
+      );
     }
     lines.push('');
   }
@@ -189,10 +236,10 @@ export function compileLivingDecisionLedger(session: SessionState): string {
   const open = decisions.filter((d) => !d.resolution || d.resolution.conviction === 'open');
 
   const lines: string[] = [
-    `# Living Decision Ledger: ${session.title}`,
+    `# Living Decision Ledger: ${formatInlineText(session.title)}`,
     '',
     `- **Session ID:** \`${session.sessionId}\``,
-    `- **Workspace:** \`${session.workspacePath}\``,
+    `- **Workspace:** ${formatCodeSpan(session.workspacePath)}`,
     `- **Phase:** \`${session.phase}\``,
     `- **Rounds Completed:** ${session.rounds.length}`,
     `- **Last Updated:** ${session.updatedAt}`,
@@ -209,6 +256,7 @@ export function compileLivingDecisionLedger(session: SessionState): string {
     '>    clean boundary or run a short timeboxed spike and confirm before committing.',
     '',
     ...renderTensionsSection(getHighStakesTensions(session)),
+    ...renderApprovalNotes(session),
     ...renderDecisionGroup('## Locked Invariants (`locked`)', locked, '_None locked yet._'),
     ...renderDecisionGroup(
       '## Working Defaults (`leaning` — Revisit If Friction Appears)',

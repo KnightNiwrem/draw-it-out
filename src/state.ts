@@ -4,17 +4,23 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   type AssumptionRecord,
+  type DecisionDraft,
+  type DecisionOption,
   type DecisionRecord,
+  type DecisionResolution,
   type FeedbackSubmission,
   getHighStakesTensions,
+  isSessionClosed,
   type Round,
   SCHEMA_VERSION,
   type ServerMetadata,
   type SessionEvent,
   type SessionState,
   type Slide,
+  type SlideDraft,
 } from './types.ts';
 import {
+  parseServerMetadata,
   ValidationError,
   validateFeedbackInput,
   validateRoundDraft,
@@ -78,21 +84,163 @@ function slugifyTitle(title: string): string {
   return slug.length > 0 ? slug : 'session';
 }
 
+const LOCK_RETRY_MS = 20;
+const LOCK_TIMEOUT_MS = 5000;
+const STALE_LOCK_MS = 15_000;
+
 function createSessionId(title: string, now: Date): string {
   const yyyy = now.getUTCFullYear();
   const mm = String(now.getUTCMonth() + 1).padStart(2, '0');
   const dd = String(now.getUTCDate()).padStart(2, '0');
-  const suffix = crypto.randomBytes(2).toString('hex');
+  const suffix = crypto.randomBytes(4).toString('hex');
   return `${yyyy}${mm}${dd}-${slugifyTitle(title)}-${suffix}`;
 }
 
-async function writeJsonAtomic(targetPath: string, data: unknown): Promise<void> {
+export async function writeTextAtomic(
+  targetPath: string,
+  content: string,
+  mode = 0o600,
+): Promise<void> {
   const dir = path.dirname(targetPath);
-  await fs.mkdir(dir, { recursive: true });
+  await fs.mkdir(dir, { recursive: true, mode: mode === 0o600 ? 0o700 : 0o755 });
+  const existingMode = await fs
+    .stat(targetPath)
+    .then((stat) => stat.mode & 0o777)
+    .catch(() => undefined);
   const tmpPath = `${targetPath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-  const serialized = `${JSON.stringify(data, null, 2)}\n`;
-  await fs.writeFile(tmpPath, serialized, { encoding: 'utf8', mode: 0o600 });
-  await fs.rename(tmpPath, targetPath);
+  try {
+    if (existingMode !== undefined) {
+      await fs.writeFile(tmpPath, content, { encoding: 'utf8', mode: 0o600 });
+      if (existingMode !== 0o600) {
+        await fs.chmod(tmpPath, existingMode);
+      }
+    } else {
+      await fs.writeFile(tmpPath, content, { encoding: 'utf8', mode });
+    }
+    await fs.rename(tmpPath, targetPath);
+  } catch (error) {
+    await fs.unlink(tmpPath).catch(() => {});
+    throw error;
+  }
+}
+
+async function writeJsonAtomic(targetPath: string, data: unknown): Promise<void> {
+  await writeTextAtomic(targetPath, `${JSON.stringify(data, null, 2)}\n`, 0o600);
+}
+
+function isProcessAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function isStaleDeadLock(lockPath: string): Promise<boolean> {
+  const stat = await fs.stat(lockPath);
+  if (Date.now() - stat.mtimeMs <= STALE_LOCK_MS) {
+    return false;
+  }
+  const content = await fs.readFile(lockPath, 'utf8');
+  const pid = Number(content.split(':')[0]);
+  return !(Number.isInteger(pid) && pid > 0 && isProcessAlive(pid));
+}
+
+async function tryBreakStaleLock(lockPath: string): Promise<boolean> {
+  try {
+    if (!(await isStaleDeadLock(lockPath))) {
+      return false;
+    }
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT';
+  }
+
+  const reclaimPath = `${lockPath}.reclaim`;
+  try {
+    const handle = await fs.open(reclaimPath, 'wx', 0o600);
+    await handle.close();
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
+      const stat = await fs.stat(reclaimPath).catch(() => undefined);
+      if (stat && Date.now() - stat.mtimeMs > STALE_LOCK_MS) {
+        await fs.unlink(reclaimPath).catch(() => {});
+      }
+    }
+    return false;
+  }
+
+  try {
+    if (!(await isStaleDeadLock(lockPath))) {
+      return false;
+    }
+    await fs.unlink(lockPath);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT';
+  } finally {
+    await fs.unlink(reclaimPath).catch(() => {});
+  }
+}
+
+async function withSessionLock<T>(
+  sessionId: string,
+  homeDir: string | undefined,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const paths = getSessionPaths(sessionId, homeDir);
+  const lockPath = path.join(paths.sessionDir, '.lock');
+  const ownerToken = `${process.pid}:${crypto.randomBytes(6).toString('hex')}`;
+  const tmpLockPath = `${lockPath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+  const deadline = Date.now() + LOCK_TIMEOUT_MS;
+
+  try {
+    await fs.writeFile(tmpLockPath, ownerToken, { encoding: 'utf8', mode: 0o600 });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      throw new Error(`Session "${sessionId}" not found in ${paths.rootDir}`);
+    }
+    throw error;
+  }
+
+  try {
+    while (true) {
+      try {
+        await fs.link(tmpLockPath, lockPath);
+        break;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === 'ENOENT') {
+          throw new Error(`Session "${sessionId}" not found in ${paths.rootDir}`);
+        }
+        if (code !== 'EEXIST') {
+          throw error;
+        }
+        if (Date.now() >= deadline) {
+          throw new Error(`Timed out waiting for lock on session "${sessionId}"`);
+        }
+        const brokeStale = await tryBreakStaleLock(lockPath);
+        if (!brokeStale) {
+          await new Promise((resolve) => setTimeout(resolve, LOCK_RETRY_MS));
+        }
+      }
+    }
+  } finally {
+    await fs.unlink(tmpLockPath).catch(() => {});
+  }
+
+  try {
+    return await fn();
+  } finally {
+    try {
+      const currentOwner = await fs.readFile(lockPath, 'utf8');
+      if (currentOwner === ownerToken) {
+        await fs.unlink(lockPath);
+      }
+    } catch {
+      // Lock was already removed.
+    }
+  }
 }
 
 async function appendEvent(eventsPath: string, event: SessionEvent): Promise<void> {
@@ -115,8 +263,27 @@ export async function createSession(options: {
   const workspacePath = path.resolve(options.workspacePath);
   const now = new Date();
   const nowIso = now.toISOString();
-  const sessionId = createSessionId(title, now);
-  const paths = getSessionPaths(sessionId, options.homeDir);
+  const rootDir = path.join(resolveHomeDir(options.homeDir), 'sessions');
+  await fs.mkdir(rootDir, { recursive: true, mode: 0o700 });
+
+  let sessionId = '';
+  let paths: SessionPaths | undefined;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    sessionId = createSessionId(title, now);
+    const candidate = getSessionPaths(sessionId, options.homeDir);
+    try {
+      await fs.mkdir(candidate.sessionDir, { mode: 0o700 });
+      paths = candidate;
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') {
+        throw error;
+      }
+    }
+  }
+  if (!paths) {
+    throw new Error('Failed to allocate a unique session ID');
+  }
 
   const state: SessionState = {
     schemaVersion: SCHEMA_VERSION,
@@ -132,7 +299,6 @@ export async function createSession(options: {
     submissions: [],
   };
 
-  await fs.mkdir(paths.sessionDir, { recursive: true, mode: 0o700 });
   await writeJsonAtomic(paths.statePath, state);
   await appendEvent(paths.eventsPath, { type: 'session_created', at: nowIso, title });
   return state;
@@ -221,63 +387,87 @@ export function summarizeSession(session: SessionState): SessionSummary {
   };
 }
 
-export async function addRound(
-  sessionId: string,
-  rawDraft: unknown,
-  homeDir?: string,
-): Promise<{ readonly session: SessionState; readonly round: Round }> {
-  const draft = validateRoundDraft(rawDraft);
-  const current = await loadSession(sessionId, homeDir);
+function optionsMatch(left: DecisionOption, right: DecisionOption): boolean {
+  return (
+    left.label === right.label &&
+    left.summary === right.summary &&
+    left.tradeoffs.length === right.tradeoffs.length &&
+    left.tradeoffs.every((item, idx) => item === right.tradeoffs[idx])
+  );
+}
 
-  if (current.phase === 'closed') {
-    throw new ValidationError(['Cannot add a round to a closed session']);
+function reconcileDecisionResolution(
+  existing: DecisionRecord | undefined,
+  next: DecisionDraft,
+): DecisionResolution | undefined {
+  if (!existing) {
+    return undefined;
   }
-  if (current.rounds.length === 0 && draft.kind !== 'initial') {
-    throw new ValidationError(['First round must have kind "initial"']);
-  }
-  if (current.rounds.length > 0 && draft.kind !== 'delta') {
-    throw new ValidationError(['Subsequent rounds must have kind "delta"']);
+  const prior = existing.resolution;
+  if (!prior?.selectedOptionId) {
+    return prior;
   }
 
-  const roundNumber = current.rounds.length + 1;
-  const nowIso = new Date().toISOString();
+  const nextOption = next.options.find((opt) => opt.id === prior.selectedOptionId);
+  const prevOption = existing.options.find((opt) => opt.id === prior.selectedOptionId);
+  const optionChangedOrRemoved =
+    !nextOption || !prevOption || !optionsMatch(prevOption, nextOption);
 
-  const decisions: Record<string, DecisionRecord> = { ...current.decisions };
-  const assumptions: Record<string, AssumptionRecord> = { ...current.assumptions };
+  if (!optionChangedOrRemoved) {
+    return prior;
+  }
+  if (!prior.customDirection) {
+    return undefined;
+  }
+  return {
+    ...prior,
+    selectedOptionId: undefined,
+    conviction: prior.conviction === 'locked' ? 'leaning' : prior.conviction,
+  };
+}
+
+interface PendingPromotion {
+  readonly assumptionId: string;
+  readonly decisionId: string;
+}
+
+function applyRoundSlides(
+  slideDrafts: readonly SlideDraft[],
+  roundNumber: number,
+  decisions: Record<string, DecisionRecord>,
+  assumptions: Record<string, AssumptionRecord>,
+): { readonly slides: Slide[]; readonly pendingPromotions: PendingPromotion[] } {
   const slides: Slide[] = [];
+  const pendingPromotions: PendingPromotion[] = [];
 
-  for (const slideDraft of draft.slides) {
+  for (const slideDraft of slideDrafts) {
     if (slideDraft.kind === 'decision') {
-      const existing = decisions[slideDraft.decision.id];
+      const existing = Object.hasOwn(decisions, slideDraft.decision.id)
+        ? decisions[slideDraft.decision.id]
+        : undefined;
       const nextDecision: DecisionRecord = {
         ...slideDraft.decision,
         introducedInRound: existing?.introducedInRound ?? roundNumber,
         lastUpdatedRound: roundNumber,
-        resolution: existing?.resolution,
+        resolution: reconcileDecisionResolution(existing, slideDraft.decision),
       };
       decisions[nextDecision.id] = nextDecision;
 
       if (nextDecision.promotedFromAssumptionId) {
-        const promotedSource = assumptions[nextDecision.promotedFromAssumptionId];
-        if (promotedSource) {
-          assumptions[promotedSource.id] = {
-            ...promotedSource,
-            status: 'promoted',
-            promotedDecisionId: nextDecision.id,
-          };
-        }
+        pendingPromotions.push({
+          assumptionId: nextDecision.promotedFromAssumptionId,
+          decisionId: nextDecision.id,
+        });
       }
 
       const { decision: _ignored, ...baseFields } = slideDraft;
-      slides.push({
-        ...baseFields,
-        kind: 'decision',
-        decisionId: nextDecision.id,
-      });
+      slides.push({ ...baseFields, kind: 'decision', decisionId: nextDecision.id });
     } else if (slideDraft.kind === 'assumptions') {
       const ids: string[] = [];
       for (const assumptionDraft of slideDraft.assumptions) {
-        const existing = assumptions[assumptionDraft.id];
+        const existing = Object.hasOwn(assumptions, assumptionDraft.id)
+          ? assumptions[assumptionDraft.id]
+          : undefined;
         assumptions[assumptionDraft.id] = {
           id: assumptionDraft.id,
           statement: assumptionDraft.statement,
@@ -291,38 +481,94 @@ export async function addRound(
       }
 
       const { assumptions: _ignored, ...baseFields } = slideDraft;
-      slides.push({
-        ...baseFields,
-        kind: 'assumptions',
-        assumptionIds: ids,
-      });
+      slides.push({ ...baseFields, kind: 'assumptions', assumptionIds: ids });
     } else {
       slides.push(slideDraft);
     }
   }
 
-  const round: Round = {
-    roundNumber,
-    kind: draft.kind,
-    title: draft.title,
-    deltaSummary: draft.deltaSummary,
-    slides,
-    publishedAt: nowIso,
-  };
+  return { slides, pendingPromotions };
+}
 
-  const nextState: SessionState = {
-    ...current,
-    updatedAt: nowIso,
-    phase: 'awaiting-feedback',
-    rounds: [...current.rounds, round],
-    decisions,
-    assumptions,
-  };
+function applyPendingPromotions(
+  pendingPromotions: readonly PendingPromotion[],
+  assumptions: Record<string, AssumptionRecord>,
+): void {
+  for (const promotion of pendingPromotions) {
+    const promotedSource = Object.hasOwn(assumptions, promotion.assumptionId)
+      ? assumptions[promotion.assumptionId]
+      : undefined;
+    if (!promotedSource) {
+      throw new ValidationError([
+        `decision "${promotion.decisionId}" references unknown promotedFromAssumptionId "${promotion.assumptionId}"`,
+      ]);
+    }
+    assumptions[promotedSource.id] = {
+      ...promotedSource,
+      status: 'promoted',
+      promotedDecisionId: promotion.decisionId,
+    };
+  }
+}
 
-  const paths = getSessionPaths(sessionId, homeDir);
-  await writeJsonAtomic(paths.statePath, nextState);
-  await appendEvent(paths.eventsPath, { type: 'round_published', at: nowIso, roundNumber });
-  return { session: nextState, round };
+export async function addRound(
+  sessionId: string,
+  rawDraft: unknown,
+  homeDir?: string,
+): Promise<{ readonly session: SessionState; readonly round: Round }> {
+  const draft = validateRoundDraft(rawDraft);
+  return withSessionLock(sessionId, homeDir, async () => {
+    const current = await loadSession(sessionId, homeDir);
+
+    if (isSessionClosed(current)) {
+      throw new ValidationError(['Cannot add a round to a closed session']);
+    }
+    if (current.phase === 'approved') {
+      throw new ValidationError(['Cannot add a round to an approved session']);
+    }
+    if (current.rounds.length === 0 && draft.kind !== 'initial') {
+      throw new ValidationError(['First round must have kind "initial"']);
+    }
+    if (current.rounds.length > 0 && draft.kind !== 'delta') {
+      throw new ValidationError(['Subsequent rounds must have kind "delta"']);
+    }
+
+    const roundNumber = current.rounds.length + 1;
+    const nowIso = new Date().toISOString();
+
+    const decisions: Record<string, DecisionRecord> = { ...current.decisions };
+    const assumptions: Record<string, AssumptionRecord> = { ...current.assumptions };
+    const { slides, pendingPromotions } = applyRoundSlides(
+      draft.slides,
+      roundNumber,
+      decisions,
+      assumptions,
+    );
+    applyPendingPromotions(pendingPromotions, assumptions);
+
+    const round: Round = {
+      roundNumber,
+      kind: draft.kind,
+      title: draft.title,
+      deltaSummary: draft.deltaSummary,
+      slides,
+      publishedAt: nowIso,
+    };
+
+    const nextState: SessionState = {
+      ...current,
+      updatedAt: nowIso,
+      phase: 'awaiting-feedback',
+      rounds: [...current.rounds, round],
+      decisions,
+      assumptions,
+    };
+
+    const paths = getSessionPaths(sessionId, homeDir);
+    await writeJsonAtomic(paths.statePath, nextState);
+    await appendEvent(paths.eventsPath, { type: 'round_published', at: nowIso, roundNumber });
+    return { session: nextState, round };
+  });
 }
 
 export async function recordFeedback(
@@ -330,111 +576,122 @@ export async function recordFeedback(
   rawFeedback: unknown,
   homeDir?: string,
 ): Promise<{ readonly session: SessionState; readonly submission: FeedbackSubmission }> {
-  const current = await loadSession(sessionId, homeDir);
-  if (current.phase === 'closed') {
-    throw new ValidationError(['Cannot submit feedback to a closed session']);
-  }
-
-  const input = validateFeedbackInput(rawFeedback, current);
-  const nowIso = new Date().toISOString();
-  const submissionId = `sub-${crypto.randomBytes(4).toString('hex')}`;
-
-  const decisions: Record<string, DecisionRecord> = { ...current.decisions };
-  for (const response of input.decisionResponses) {
-    const existing = decisions[response.decisionId];
-    if (!existing) {
-      continue;
+  return withSessionLock(sessionId, homeDir, async () => {
+    const current = await loadSession(sessionId, homeDir);
+    if (isSessionClosed(current)) {
+      throw new ValidationError(['Cannot submit feedback to a closed session']);
     }
-    decisions[response.decisionId] = {
-      ...existing,
-      resolution: {
-        selectedOptionId: response.selectedOptionId,
-        customDirection: response.customDirection,
-        conviction: response.conviction,
-        note: response.note,
-        decidedInRound: input.roundNumber,
-        decidedAt: nowIso,
-      },
-    };
-  }
-
-  const assumptions: Record<string, AssumptionRecord> = { ...current.assumptions };
-  for (const challenge of input.assumptionChallenges) {
-    const existing = assumptions[challenge.assumptionId];
-    if (!existing) {
-      continue;
+    if (current.phase === 'approved') {
+      throw new ValidationError(['Cannot submit feedback to an already approved session']);
     }
-    assumptions[challenge.assumptionId] = {
-      ...existing,
-      status: 'challenged',
-      challengeNote: challenge.note,
+
+    const input = validateFeedbackInput(rawFeedback, current);
+    const nowIso = new Date().toISOString();
+    const submissionId = `sub-${crypto.randomBytes(4).toString('hex')}`;
+
+    const decisions: Record<string, DecisionRecord> = { ...current.decisions };
+    for (const response of input.decisionResponses) {
+      const existing = Object.hasOwn(decisions, response.decisionId)
+        ? decisions[response.decisionId]
+        : undefined;
+      if (!existing) {
+        continue;
+      }
+      decisions[response.decisionId] = {
+        ...existing,
+        resolution: {
+          selectedOptionId: response.selectedOptionId,
+          customDirection: response.customDirection,
+          conviction: response.conviction,
+          note: response.note,
+          decidedInRound: input.roundNumber,
+          decidedAt: nowIso,
+        },
+      };
+    }
+
+    const assumptions: Record<string, AssumptionRecord> = { ...current.assumptions };
+    for (const challenge of input.assumptionChallenges) {
+      const existing = Object.hasOwn(assumptions, challenge.assumptionId)
+        ? assumptions[challenge.assumptionId]
+        : undefined;
+      if (!existing) {
+        continue;
+      }
+      assumptions[challenge.assumptionId] = {
+        ...existing,
+        status: 'challenged',
+        challengeNote: challenge.note,
+      };
+    }
+
+    const submission: FeedbackSubmission = {
+      ...input,
+      submissionId,
+      submittedAt: nowIso,
     };
-  }
 
-  const submission: FeedbackSubmission = {
-    ...input,
-    submissionId,
-    submittedAt: nowIso,
-  };
+    const nextState: SessionState = {
+      ...current,
+      updatedAt: nowIso,
+      phase: input.intent === 'approve' ? 'approved' : 'revising',
+      decisions,
+      assumptions,
+      submissions: [...current.submissions, submission],
+    };
 
-  const nextState: SessionState = {
-    ...current,
-    updatedAt: nowIso,
-    phase: input.intent === 'approve' ? 'approved' : 'revising',
-    decisions,
-    assumptions,
-    submissions: [...current.submissions, submission],
-  };
-
-  const paths = getSessionPaths(sessionId, homeDir);
-  await writeJsonAtomic(paths.statePath, nextState);
-  await appendEvent(paths.eventsPath, {
-    type: 'feedback_submitted',
-    at: nowIso,
-    submissionId,
-    roundNumber: input.roundNumber,
-    intent: input.intent,
+    const paths = getSessionPaths(sessionId, homeDir);
+    await writeJsonAtomic(paths.statePath, nextState);
+    await appendEvent(paths.eventsPath, {
+      type: 'feedback_submitted',
+      at: nowIso,
+      submissionId,
+      roundNumber: input.roundNumber,
+      intent: input.intent,
+    });
+    return { session: nextState, submission };
   });
-  return { session: nextState, submission };
 }
 
 export async function popUnacknowledgedSubmission(
   sessionId: string,
   homeDir?: string,
 ): Promise<FeedbackSubmission | undefined> {
-  const current = await loadSession(sessionId, homeDir);
-  const index = current.submissions.findIndex((item) => !item.acknowledgedAt);
-  if (index === -1) {
-    return undefined;
-  }
+  return withSessionLock(sessionId, homeDir, async () => {
+    const current = await loadSession(sessionId, homeDir);
+    const index = current.submissions.findIndex((item) => !item.acknowledgedAt);
+    if (index === -1) {
+      return undefined;
+    }
 
-  const nowIso = new Date().toISOString();
-  const target = current.submissions[index];
-  if (!target) {
-    return undefined;
-  }
-  const acknowledged: FeedbackSubmission = {
-    ...target,
-    acknowledgedAt: nowIso,
-  };
+    const nowIso = new Date().toISOString();
+    const target = current.submissions[index];
+    if (!target) {
+      return undefined;
+    }
+    const acknowledged: FeedbackSubmission = {
+      ...target,
+      acknowledgedAt: nowIso,
+    };
 
-  const nextSubmissions = current.submissions.map((item, idx) =>
-    idx === index ? acknowledged : item,
-  );
-  const nextState: SessionState = {
-    ...current,
-    updatedAt: nowIso,
-    submissions: nextSubmissions,
-  };
+    const nextSubmissions = current.submissions.map((item, idx) =>
+      idx === index ? acknowledged : item,
+    );
+    const nextState: SessionState = {
+      ...current,
+      updatedAt: nowIso,
+      submissions: nextSubmissions,
+    };
 
-  const paths = getSessionPaths(sessionId, homeDir);
-  await writeJsonAtomic(paths.statePath, nextState);
-  await appendEvent(paths.eventsPath, {
-    type: 'feedback_acknowledged',
-    at: nowIso,
-    submissionId: acknowledged.submissionId,
+    const paths = getSessionPaths(sessionId, homeDir);
+    await writeJsonAtomic(paths.statePath, nextState);
+    await appendEvent(paths.eventsPath, {
+      type: 'feedback_acknowledged',
+      at: nowIso,
+      submissionId: acknowledged.submissionId,
+    });
+    return acknowledged;
   });
-  return acknowledged;
 }
 
 export async function markLedgerExported(
@@ -442,22 +699,24 @@ export async function markLedgerExported(
   outputPath: string,
   homeDir?: string,
 ): Promise<SessionState> {
-  const current = await loadSession(sessionId, homeDir);
-  const nowIso = new Date().toISOString();
-  const resolvedPath = path.resolve(outputPath);
-  const nextState: SessionState = {
-    ...current,
-    updatedAt: nowIso,
-    exportedLedgerPath: resolvedPath,
-  };
-  const paths = getSessionPaths(sessionId, homeDir);
-  await writeJsonAtomic(paths.statePath, nextState);
-  await appendEvent(paths.eventsPath, {
-    type: 'ledger_exported',
-    at: nowIso,
-    path: resolvedPath,
+  return withSessionLock(sessionId, homeDir, async () => {
+    const current = await loadSession(sessionId, homeDir);
+    const nowIso = new Date().toISOString();
+    const resolvedPath = path.resolve(outputPath);
+    const nextState: SessionState = {
+      ...current,
+      updatedAt: nowIso,
+      exportedLedgerPath: resolvedPath,
+    };
+    const paths = getSessionPaths(sessionId, homeDir);
+    await writeJsonAtomic(paths.statePath, nextState);
+    await appendEvent(paths.eventsPath, {
+      type: 'ledger_exported',
+      at: nowIso,
+      path: resolvedPath,
+    });
+    return nextState;
   });
-  return nextState;
 }
 
 export async function closeSession(
@@ -465,17 +724,20 @@ export async function closeSession(
   reason: string,
   homeDir?: string,
 ): Promise<SessionState> {
-  const current = await loadSession(sessionId, homeDir);
-  const nowIso = new Date().toISOString();
-  const nextState: SessionState = {
-    ...current,
-    updatedAt: nowIso,
-    phase: current.phase === 'approved' ? 'approved' : 'closed',
-  };
-  const paths = getSessionPaths(sessionId, homeDir);
-  await writeJsonAtomic(paths.statePath, nextState);
-  await appendEvent(paths.eventsPath, { type: 'session_closed', at: nowIso, reason });
-  return nextState;
+  return withSessionLock(sessionId, homeDir, async () => {
+    const current = await loadSession(sessionId, homeDir);
+    const nowIso = new Date().toISOString();
+    const nextState: SessionState = {
+      ...current,
+      updatedAt: nowIso,
+      closedAt: current.closedAt ?? nowIso,
+      phase: current.phase === 'approved' ? 'approved' : 'closed',
+    };
+    const paths = getSessionPaths(sessionId, homeDir);
+    await writeJsonAtomic(paths.statePath, nextState);
+    await appendEvent(paths.eventsPath, { type: 'session_closed', at: nowIso, reason });
+    return nextState;
+  });
 }
 
 export async function writeServerMetadata(
@@ -493,17 +755,24 @@ export async function readServerMetadata(
   const paths = getSessionPaths(sessionId, homeDir);
   try {
     const raw = await fs.readFile(paths.serverPath, 'utf8');
-    return JSON.parse(raw) as ServerMetadata;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-      return undefined;
-    }
+    return parseServerMetadata(JSON.parse(raw));
+  } catch {
     return undefined;
   }
 }
 
-export async function clearServerMetadata(sessionId: string, homeDir?: string): Promise<void> {
+export async function clearServerMetadata(
+  sessionId: string,
+  homeDir?: string,
+  expectedPid?: number,
+): Promise<void> {
   const paths = getSessionPaths(sessionId, homeDir);
+  if (expectedPid !== undefined) {
+    const current = await readServerMetadata(sessionId, homeDir);
+    if (current && current.pid !== expectedPid) {
+      return;
+    }
+  }
   try {
     await fs.unlink(paths.serverPath);
   } catch (error) {

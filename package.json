@@ -13,7 +13,7 @@
     "fmt": "biome format --write .",
     "lint": "biome lint --error-on-warnings .",
     "check": "tsc --noEmit && tsc -p tsconfig.src.json --noEmit",
-    "test": "bun test tests/validate.test.ts tests/state.test.ts tests/export.test.ts tests/server.test.ts",
+    "test": "bun test tests/*.test.ts",
     "test:e2e": "bun test ./tests/deck.e2e.ts"
   },
   "devDependencies": {

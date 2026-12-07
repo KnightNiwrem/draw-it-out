@@ -81,9 +81,16 @@ describe('loopback server security and live sync', () => {
       });
       expect(badHost.statusCode).toBe(403);
 
-      // 2. Missing or wrong token must be 401
+      // 2. Missing or wrong token must be 401; malformed URL returns 400 without crashing
       const noToken = await fetch(`http://127.0.0.1:${port}/api/session`);
       expect(noToken.status).toBe(401);
+
+      const malformedUrl = await rawHttpGet({
+        port,
+        path: 'http://[invalid',
+        headers: { Host: `127.0.0.1:${port}` },
+      });
+      expect(malformedUrl.statusCode).toBe(400);
 
       const badToken = await fetch(`http://127.0.0.1:${port}/api/session`, {
         headers: { 'X-Session-Token': 'wrong-token' },
@@ -280,11 +287,49 @@ describe('CLI portability under Node.js 22 native TypeScript execution', () => {
       const ledgerText = await fs.readFile(ledgerPath, 'utf8');
       expect(ledgerText).toContain('## Agent Revisit Contract');
       expect(ledgerText).toContain('Session Storage Location');
+
+      // Boolean flags before positional session IDs must not consume the session ID
+      const allFeedback = JSON.parse(
+        await runNodeCli(['feedback', '--all', created.sessionId]),
+      ) as {
+        submissions: unknown[];
+      };
+      expect(allFeedback.submissions).toHaveLength(1);
+
+      // Exporting inside internal session storage must be rejected
+      const internalStatePath = path.join(tempHome, 'sessions', created.sessionId, 'state.json');
+      await expect(
+        runNodeCli(['export', created.sessionId, '--out', internalStatePath]),
+      ).rejects.toThrow(/--out cannot write inside the internal session storage/);
+
+      // Unknown flags (long & short) and invalid ports must fail explicitly
+      await expect(runNodeCli(['list', '--unknown-flag'])).rejects.toThrow(
+        /Unknown option: --unknown-flag/,
+      );
+      await expect(runNodeCli(['list', '-x'])).rejects.toThrow(/Unknown option: -x/);
+      await expect(runNodeCli(['serve', created.sessionId, '--port', '99999'])).rejects.toThrow(
+        /--port must be an integer between 0 and 65535/,
+      );
     } finally {
       const closed = JSON.parse(await runNodeCli(['close', created.sessionId])) as {
         serverStopped: boolean;
       };
       expect(closed.serverStopped).toBe(true);
     }
+
+    // wait on an approved-and-closed session must return closed immediately (not hang)
+    const waitAfterClose = JSON.parse(
+      await runNodeCli(['wait', created.sessionId, '--timeout', '5']),
+    ) as { status: string };
+    expect(waitAfterClose.status).toBe('closed');
+  });
+
+  test('bin/draw-it-out wrapper works when invoked through a symlink', async () => {
+    const symlinkPath = path.join(tempHome, 'draw-it-out-link');
+    await fs.symlink(path.join(REPO_ROOT, 'bin', 'draw-it-out'), symlinkPath);
+    const { stdout } = await execFileAsync(symlinkPath, ['list', '--home', tempHome], {
+      cwd: REPO_ROOT,
+    });
+    expect(JSON.parse(stdout)).toEqual({ sessions: [] });
   });
 });

@@ -20,6 +20,8 @@ import {
   SCHEMA_VERSION,
   type SequenceParticipant,
   type SequenceStep,
+  type ServerMetadata,
+  type SessionPhase,
   type SessionState,
   type SlideComment,
   type SlideDraft,
@@ -46,6 +48,13 @@ const NODE_TONES: ReadonlySet<string> = new Set<NodeTone>([
   'muted',
 ]);
 const EDGE_STYLES: ReadonlySet<string> = new Set<EdgeStyle>(['solid', 'dashed']);
+const SESSION_PHASES: ReadonlySet<string> = new Set<SessionPhase>([
+  'discovering',
+  'awaiting-feedback',
+  'revising',
+  'approved',
+  'closed',
+]);
 
 export class ValidationError extends Error {
   readonly issues: readonly string[];
@@ -722,6 +731,7 @@ export function validateRoundDraft(input: unknown): RoundDraft {
   const slides: SlideDraft[] = [];
   const slideIds = new Set<string>();
   const decisionIdsInRound = new Set<string>();
+  const assumptionIdsInRound = new Set<string>();
 
   if (!Array.isArray(rawSlides) || rawSlides.length === 0) {
     issues.push('round.slides must contain at least 1 slide');
@@ -743,6 +753,18 @@ export function validateRoundDraft(input: unknown): RoundDraft {
           );
         }
         decisionIdsInRound.add(slide.decision.id);
+      }
+      if (slide.kind === 'assumptions') {
+        for (const assumption of slide.assumptions) {
+          if (assumption.id && assumptionIdsInRound.has(assumption.id)) {
+            issues.push(
+              `round.slides[${i}].assumptions id "${assumption.id}" appears twice in the same round`,
+            );
+          }
+          if (assumption.id) {
+            assumptionIdsInRound.add(assumption.id);
+          }
+        }
       }
       slides.push(slide);
     }
@@ -814,7 +836,10 @@ function validateDecisionResponses(
       continue;
     }
     const decisionId = readRequiredString(raw, 'decisionId', path, issues);
-    const existingDecision = decisionId ? session.decisions[decisionId] : undefined;
+    const existingDecision =
+      decisionId && Object.hasOwn(session.decisions, decisionId)
+        ? session.decisions[decisionId]
+        : undefined;
     if (decisionId && !existingDecision) {
       issues.push(`${path}.decisionId "${decisionId}" does not exist in session`);
     }
@@ -876,7 +901,7 @@ function validateAssumptionChallenges(
       continue;
     }
     const assumptionId = readRequiredString(raw, 'assumptionId', path, issues);
-    if (assumptionId && !session.assumptions[assumptionId]) {
+    if (assumptionId && !Object.hasOwn(session.assumptions, assumptionId)) {
       issues.push(`${path}.assumptionId "${assumptionId}" does not exist in session`);
     }
     const note = readRequiredString(raw, 'note', path, issues);
@@ -891,13 +916,19 @@ export function validateFeedbackInput(input: unknown, session: SessionState): Fe
     throw new ValidationError(['feedback payload must be a JSON object']);
   }
 
+  const latestRound = session.rounds[session.rounds.length - 1];
   const roundNumber = input.roundNumber;
-  const targetRound =
-    typeof roundNumber === 'number' && Number.isInteger(roundNumber)
-      ? session.rounds.find((round) => round.roundNumber === roundNumber)
-      : undefined;
-  if (!targetRound) {
-    issues.push('feedback.roundNumber must reference an existing round');
+  let targetRound: SessionState['rounds'][number] | undefined;
+  if (!latestRound) {
+    issues.push('session has no published rounds to receive feedback');
+  } else if (typeof roundNumber !== 'number' || !Number.isInteger(roundNumber)) {
+    issues.push('feedback.roundNumber must be an integer referencing the latest round');
+  } else if (roundNumber !== latestRound.roundNumber) {
+    issues.push(
+      `feedback.roundNumber (${roundNumber}) must match the latest round (${latestRound.roundNumber})`,
+    );
+  } else {
+    targetRound = latestRound;
   }
 
   let intent: FeedbackIntent = 'iterate';
@@ -936,6 +967,43 @@ export function validateFeedbackInput(input: unknown, session: SessionState): Fe
   };
 }
 
+function validatePersistedRounds(rawRounds: unknown, issues: string[]): void {
+  if (!Array.isArray(rawRounds)) {
+    issues.push('session.rounds must be an array');
+    return;
+  }
+  for (let i = 0; i < rawRounds.length; i++) {
+    const round = rawRounds[i];
+    if (
+      !isRecord(round) ||
+      typeof round.roundNumber !== 'number' ||
+      !Number.isInteger(round.roundNumber) ||
+      !Array.isArray(round.slides) ||
+      !round.slides.every((slide) => isRecord(slide) && typeof slide.id === 'string')
+    ) {
+      issues.push(`session.rounds[${i}] is malformed`);
+    }
+  }
+}
+
+function validatePersistedDecisions(rawDecisions: unknown, issues: string[]): void {
+  if (!isRecord(rawDecisions)) {
+    issues.push('session.decisions must be an object');
+    return;
+  }
+  for (const [id, decision] of Object.entries(rawDecisions)) {
+    if (
+      !isRecord(decision) ||
+      typeof decision.doorType !== 'string' ||
+      !DOOR_TYPES.has(decision.doorType) ||
+      !Array.isArray(decision.options) ||
+      !decision.options.every((opt) => isRecord(opt) && typeof opt.id === 'string')
+    ) {
+      issues.push(`session.decisions["${id}"] is malformed`);
+    }
+  }
+}
+
 export function validateSessionState(input: unknown): SessionState {
   const issues: string[] = [];
   if (!isRecord(input)) {
@@ -953,12 +1021,23 @@ export function validateSessionState(input: unknown): SessionState {
   if (typeof input.workspacePath !== 'string') {
     issues.push('session.workspacePath is missing');
   }
-  if (!Array.isArray(input.rounds)) {
-    issues.push('session.rounds must be an array');
+  if (typeof input.createdAt !== 'string' || input.createdAt.length === 0) {
+    issues.push('session.createdAt is missing');
   }
-  if (!isRecord(input.decisions)) {
-    issues.push('session.decisions must be an object');
+  if (typeof input.updatedAt !== 'string' || input.updatedAt.length === 0) {
+    issues.push('session.updatedAt is missing');
   }
+  if (typeof input.phase !== 'string' || !SESSION_PHASES.has(input.phase)) {
+    issues.push('session.phase is invalid');
+  }
+  if (input.closedAt !== undefined && typeof input.closedAt !== 'string') {
+    issues.push('session.closedAt must be a string when present');
+  }
+  if (input.exportedLedgerPath !== undefined && typeof input.exportedLedgerPath !== 'string') {
+    issues.push('session.exportedLedgerPath must be a string when present');
+  }
+  validatePersistedRounds(input.rounds, issues);
+  validatePersistedDecisions(input.decisions, issues);
   if (!isRecord(input.assumptions)) {
     issues.push('session.assumptions must be an object');
   }
@@ -971,4 +1050,45 @@ export function validateSessionState(input: unknown): SessionState {
   }
 
   return input as unknown as SessionState;
+}
+
+function isLoopbackServerUrl(rawUrl: string, expectedPort: number): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    const effectivePort = parsed.port === '' ? 80 : Number(parsed.port);
+    return (
+      parsed.protocol === 'http:' &&
+      (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost') &&
+      effectivePort === expectedPort
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function parseServerMetadata(input: unknown): ServerMetadata | undefined {
+  if (!isRecord(input)) {
+    return undefined;
+  }
+  const { sessionId, pid, port, token, url, startedAt } = input;
+  if (
+    typeof sessionId !== 'string' ||
+    !SAFE_ID_PATTERN.test(sessionId) ||
+    typeof pid !== 'number' ||
+    !Number.isInteger(pid) ||
+    pid <= 0 ||
+    typeof port !== 'number' ||
+    !Number.isInteger(port) ||
+    port < 1 ||
+    port > 65535 ||
+    typeof token !== 'string' ||
+    token.length === 0 ||
+    typeof url !== 'string' ||
+    !isLoopbackServerUrl(url, port) ||
+    typeof startedAt !== 'string' ||
+    startedAt.length === 0
+  ) {
+    return undefined;
+  }
+  return { sessionId, pid, port, token, url, startedAt };
 }
