@@ -137,21 +137,49 @@ function isProcessAlive(pid: number): boolean {
   }
 }
 
+async function isStaleDeadLock(lockPath: string): Promise<boolean> {
+  const stat = await fs.stat(lockPath);
+  if (Date.now() - stat.mtimeMs <= STALE_LOCK_MS) {
+    return false;
+  }
+  const content = await fs.readFile(lockPath, 'utf8');
+  const pid = Number(content.split(':')[0]);
+  return !(Number.isInteger(pid) && pid > 0 && isProcessAlive(pid));
+}
+
 async function tryBreakStaleLock(lockPath: string): Promise<boolean> {
   try {
-    const stat = await fs.stat(lockPath);
-    if (Date.now() - stat.mtimeMs <= STALE_LOCK_MS) {
+    if (!(await isStaleDeadLock(lockPath))) {
       return false;
     }
-    const content = await fs.readFile(lockPath, 'utf8');
-    const pid = Number(content.split(':')[0]);
-    if (Number.isInteger(pid) && pid > 0 && isProcessAlive(pid)) {
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT';
+  }
+
+  const reclaimPath = `${lockPath}.reclaim`;
+  try {
+    const handle = await fs.open(reclaimPath, 'wx', 0o600);
+    await handle.close();
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
+      const stat = await fs.stat(reclaimPath).catch(() => undefined);
+      if (stat && Date.now() - stat.mtimeMs > STALE_LOCK_MS) {
+        await fs.unlink(reclaimPath).catch(() => {});
+      }
+    }
+    return false;
+  }
+
+  try {
+    if (!(await isStaleDeadLock(lockPath))) {
       return false;
     }
     await fs.unlink(lockPath);
     return true;
   } catch (error) {
     return (error as NodeJS.ErrnoException).code === 'ENOENT';
+  } finally {
+    await fs.unlink(reclaimPath).catch(() => {});
   }
 }
 

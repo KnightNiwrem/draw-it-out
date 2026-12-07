@@ -12,6 +12,7 @@ import {
   popUnacknowledgedSubmission,
   recordFeedback,
   summarizeSession,
+  writeTextAtomic,
 } from '../src/state.ts';
 import { hasHighStakesTension } from '../src/types.ts';
 import { ValidationError } from '../src/validate.ts';
@@ -382,5 +383,63 @@ describe('session state lifecycle', () => {
     await expect(addRound(created.sessionId, makeRoundTwoDeltaDraft(), tempHome)).rejects.toThrow(
       ValidationError,
     );
+  });
+
+  test('serializes concurrent stale-lock reclamation without losing submissions', async () => {
+    const created = await createSession({
+      title: 'Stale lock recovery',
+      workspacePath: '/tmp/repo',
+      homeDir: tempHome,
+    });
+    await addRound(created.sessionId, makeRoundOneDraft(), tempHome);
+
+    // Plant an expired lock owned by a dead PID
+    const paths = getSessionPaths(created.sessionId, tempHome);
+    const lockPath = path.join(paths.sessionDir, '.lock');
+    await fs.writeFile(lockPath, '999999:deadlocktoken', { encoding: 'utf8', mode: 0o600 });
+    const past = new Date(Date.now() - 60_000);
+    await fs.utimes(lockPath, past, past);
+
+    const count = 20;
+    await Promise.all(
+      Array.from({ length: count }, (_, idx) =>
+        recordFeedback(
+          created.sessionId,
+          {
+            roundNumber: 1,
+            intent: 'iterate',
+            overallNote: `Submission ${idx}`,
+            slideComments: [],
+            decisionResponses: [],
+            assumptionChallenges: [],
+          },
+          tempHome,
+        ),
+      ),
+    );
+
+    const finalState = await loadSession(created.sessionId, tempHome);
+    expect(finalState.submissions).toHaveLength(count);
+  });
+
+  test('writeTextAtomic preserves existing file permissions and applies umask for new files', async () => {
+    const privateFile = path.join(tempHome, 'private-ledger.md');
+    await fs.writeFile(privateFile, 'initial', { encoding: 'utf8', mode: 0o600 });
+    await fs.chmod(privateFile, 0o600);
+
+    // Replacing an existing 0600 file with default 0644 request must keep 0600
+    await writeTextAtomic(privateFile, 'updated', 0o644);
+    const privateStat = await fs.stat(privateFile);
+    expect(privateStat.mode & 0o777).toBe(0o600);
+
+    // Creating a brand-new file applies the requested mode masked by the process umask
+    const refFile = path.join(tempHome, 'ref-ledger.md');
+    await fs.writeFile(refFile, 'ref', { encoding: 'utf8', mode: 0o644 });
+    const refStat = await fs.stat(refFile);
+
+    const newFile = path.join(tempHome, 'new-ledger.md');
+    await writeTextAtomic(newFile, 'fresh', 0o644);
+    const newStat = await fs.stat(newFile);
+    expect(newStat.mode & 0o777).toBe(refStat.mode & 0o777);
   });
 });
